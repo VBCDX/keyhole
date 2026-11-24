@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"testing"
@@ -71,7 +72,7 @@ func TestLocalSignInWhoAmISignOut(t *testing.T) {
 }
 
 func TestLocalSignInFailures(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthLocal, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthLocal, nil)
 	h.createUser("alex@example.com", testPassword)
 	c := h.client()
 
@@ -130,7 +131,7 @@ func (h *harness) fastBackoff() {
 // that never locks the owner out: from another address the correct
 // password still works, only slowed down.
 func TestFailedSignInsAreRateLimited(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthLocal, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthLocal, nil)
 	h.behindProxy()
 	h.fastBackoff()
 	h.createUser("alex@example.com", testPassword)
@@ -170,7 +171,7 @@ func TestFailedSignInsAreRateLimited(t *testing.T) {
 // Behind a proxy many people can share an address. A successful sign-in
 // clears the address's count, so their mistakes do not add up to a lockout.
 func TestSuccessfulSignInClearsTheAddressCount(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthLocal, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthLocal, nil)
 	h.behindProxy()
 	h.fastBackoff()
 	h.srv.addressLimiter = auth.NewLimiter(3, failWindow)
@@ -222,7 +223,7 @@ func TestForgedClientAddressDoesNotEvadeLimits(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t, storetest.Backends(t)[0], config.AuthLocal, nil)
+			h := newHarness(t, storetest.SQLite(t), config.AuthLocal, nil)
 			if tc.behindProxy {
 				h.behindProxy()
 			}
@@ -272,7 +273,7 @@ func (h *harness) tryLogin(email, password, from string, out chan<- attempt) {
 // address, still gets in while an attacker's attempts are waiting.
 func TestSlowDownDoesNotHoldConnections(t *testing.T) {
 	const delay = 2 * time.Second
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthLocal, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthLocal, nil)
 	h.behindProxy()
 	h.srv.accountBackoff = auth.NewBackoff(0, delay, delay, failWindow)
 	h.srv.accountBackoff.Fail("acct:alex@example.com")
@@ -335,7 +336,7 @@ func TestSlowDownDoesNotHoldConnections(t *testing.T) {
 }
 
 func TestCSRFProtection(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthLocal, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthLocal, nil)
 	h.createUser("alex@example.com", testPassword)
 	c := h.client()
 	h.login(c, "alex@example.com", testPassword)
@@ -363,7 +364,7 @@ func TestCSRFProtection(t *testing.T) {
 }
 
 func TestSignInReplacesExistingSession(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthLocal, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthLocal, nil)
 	h.createUser("alex@example.com", testPassword)
 	c := h.client()
 	first := h.login(c, "alex@example.com", testPassword).Cookies()[0]
@@ -382,7 +383,7 @@ func TestAuthConfigPerMode(t *testing.T) {
 		local, zitadel bool
 	}{{config.AuthLocal, true, false}, {config.AuthZitadel, false, true}, {config.AuthBoth, true, true}} {
 		t.Run(string(tc.mode), func(t *testing.T) {
-			h := newHarness(t, storetest.Backends(t)[0], tc.mode, nil)
+			h := newHarness(t, storetest.SQLite(t), tc.mode, nil)
 			c := h.client()
 			got := decode[authConfigResponse](t, h.do(c, http.MethodGet, "/api/auth/config", nil, nil))
 			if got.Local != tc.local || got.Zitadel != tc.zitadel || got.SilentSignIn != tc.zitadel || got.SuiteApps == nil || len(got.SuiteApps) != 0 {
@@ -402,7 +403,7 @@ func TestAuthConfigPerMode(t *testing.T) {
 }
 
 func TestHealthAndReady(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthLocal, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthLocal, nil)
 	c := h.client()
 	if res := h.do(c, http.MethodGet, "/healthz", nil, nil); res.StatusCode != http.StatusOK {
 		t.Fatalf("healthz = %d", res.StatusCode)
@@ -430,7 +431,7 @@ func TestStaticAppAndHeaders(t *testing.T) {
 		"assets/app-1.js": {Data: []byte("console.log(1)")},
 		"favicon.svg":     {Data: []byte("<svg/>")},
 	}
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthLocal, web)
+	h := newHarness(t, storetest.SQLite(t), config.AuthLocal, web)
 	c := h.client()
 	for path, want := range map[string]string{"/": "Keyhole", "/me": "Keyhole", "/assets/app-1.js": "console.log(1)", "/favicon.svg": "<svg/>"} {
 		res := h.do(c, http.MethodGet, path, nil, nil)
@@ -461,21 +462,26 @@ func TestStaticAppAndHeaders(t *testing.T) {
 }
 
 func TestConcurrentSignInsAreBounded(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthLocal, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthLocal, nil)
 	h.createUser("alex@example.com", testPassword)
 	// Fill every slot: a sign-in must wait, and gives up with 503 when the
 	// client goes away rather than queueing unbounded work.
 	for i := 0; i < cap(h.srv.hashSlots); i++ {
 		h.srv.hashSlots <- struct{}{}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	// Called directly, so the slots stay taken until the handler has
+	// returned: the request's own deadline ends the wait, and the 503 is
+	// the only way out (over HTTP, freeing the slots could race the
+	// server's noticing that the client left).
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, h.ts.URL+"/api/auth/login",
-		strings.NewReader(`{"email":"alex@example.com","password":"`+testPassword+`"}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"email":"alex@example.com","password":"`+testPassword+`"}`)).WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json")
-	if res, err := h.client().Do(req); err == nil {
-		res.Body.Close()
-		t.Fatalf("sign-in with every hash slot taken returned %d; want it to wait", res.StatusCode)
+	rec := httptest.NewRecorder()
+	h.srv.handleLocalLogin(rec, req)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "sign-in is busy") {
+		t.Fatalf("sign-in with every hash slot taken = %d %s; want it to wait, then 503", rec.Code, rec.Body.String())
 	}
 	for i := 0; i < cap(h.srv.hashSlots); i++ {
 		<-h.srv.hashSlots

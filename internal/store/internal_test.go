@@ -25,7 +25,7 @@ func TestStatementsSplit(t *testing.T) {
 }
 
 func TestMigrationsLoad(t *testing.T) {
-	ms, err := loadMigrations()
+	ms, err := loadMigrations(migrationFS)
 	if err != nil || len(ms) == 0 || ms[0].version != 1 {
 		t.Fatalf("loadMigrations = %+v, %v", ms, err)
 	}

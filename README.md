@@ -15,8 +15,9 @@ two: it connects to the places secrets actually live, and hands out scoped, shor
 instead of copies.
 
 Keyhole is **standalone first**. It ships its own web admin — UI and API — and stands up on its own
-with `docker compose up --build` ([Docker Compose](#docker-compose-keyhole-plus-postgres), after
-copying `.env.example` to `.env`). No centralized console, no dependency on the rest of the suite.
+with `docker compose up --build` ([Docker Compose](#docker-compose-keyhole-plus-postgres)); copy
+`.env.example` to `.env` and set `POSTGRES_PASSWORD` there first. No centralized console, no
+dependency on the rest of the suite.
 
 ## Where Keyhole sits: the VBCDX architecture
 
@@ -84,15 +85,48 @@ sidecar asks the Keyhole server for a granted value over the tunnel, and the con
 who the agent is first (Model A, above).
 
 **Install it with the VBCDX installer.** The installer verifies the signed release before anything
-is written (the same trust root as the sidecar). Releases are the npm package `@vbcdx/keyhole`; the
-`@vbcdx` scope's registry comes from your npm config. Only `0.1.0-dev.*` pre-releases exist today
-(see Status), so `<x.y.z>` is one of those.
+is written (the same trust root as the sidecar). Releases are the npm package `@vbcdx/keyhole`.
+Only `0.1.0-dev.*` pre-releases exist today (see Status). **`<x.y.z>` is the version the `next`
+dist-tag names — read it, don't guess:** `npm view @vbcdx/keyhole dist-tags.next`. Install the
+version `next` names, not `latest`'s: `latest` is whatever tag a registry's publisher last set,
+not a promise of the newest (the org's Forgejo registry publishes only `next`), and where a
+registry does set it, it can still name an older pre-release. `npm view @vbcdx/keyhole dist-tags`
+prints both. Don't install an older pre-release: earlier ones lack security fixes, and some lack
+the commands this README and `docs/local-store.md` use (`keys create`, `tools create`,
+`grants create`).
+
+**You need**, on the control plane's host:
+
+- Linux with systemd, root (a root shell, or `sudo`), and `passwd` (the installer adds a system
+  user);
+- Node.js 22 with npm, for the installer;
+- **a control plane installed with its tunnel listener** (`--tunnel` and `--tunnel-name`). The
+  installer's `docs/control-plane.md`, "The tunnel listener", installs it. Keyhole needs two things
+  from it:
+  - `<tunnel name>`: the control plane's `tunnel_name`, which must resolve to this host:
+    `sudo grep '^tunnel' /etc/vbcdx-control/default/control.toml`;
+  - `<control CA file>`: a readable copy of its tunnel CA:
+    `sudo install -m 0644 /var/lib/vbcdx-control/default/tunnel/ca.crt /root/control-ca.pem`.
+
+  The installer's `docs/keyhole-server.md`, "Before you start", has the details (an IP address as
+  the tunnel name, the free ports).
+
+A minimal Debian has no `sudo` and no npm: if you are already root, run the `sudo` lines here and
+below without it, and install Node.js 22 with npm first.
+
+Set the `@vbcdx` scope's registry in the npm config of the user who runs the installer (root's, for
+`sudo`). Releases publish to the org's Forgejo npm registry,
+`https://<forgejo host>/api/packages/<owner>/npm/`; until the public release, your operator may
+name a test registry instead. A private registry needs a read token set for that URL, since npm
+keys a token by the URL, not by the scope. Then:
 
 ```sh
+npm config set @vbcdx:registry https://<forgejo host>/api/packages/<owner>/npm/
+npm config set //<forgejo host>/api/packages/<owner>/npm/:_authToken <read token>  # if a read is refused
 npm i -g @vbcdx/vbcdx      # the installer
 sudo vbcdx install service keyhole-server --version <x.y.z> \
   --link-listen 127.0.0.1:8444 --control-url https://<tunnel name>:8443 \
-  --control-ca <control CA file> --dry-run      # review the plan, then run it without --dry-run
+  --control-ca /root/control-ca.pem --dry-run      # review the plan, then run it without --dry-run
 ```
 
 The first install makes the KEK, the link key and its certificate request. The unit isn't started
@@ -110,21 +144,35 @@ To run it from a checkout instead (evaluation and development), see
 
 After the install above, on the control-plane host:
 
-1. **Register Keyhole.** `vbcdx-control services add keyhole --url https://127.0.0.1:8444 --csr
-   <link.csr> --cert-out keyhole.crt` signs the install's certificate request (the CSR is a
-   request, not a secret). Add `--replace` if the control plane already has a `keyhole` service.
-   That line is abridged: run it as the installer's `docs/keyhole-server.md` ("The link
-   certificate") shows, which copies the CSR where the `vbcdx-control` user can read it and runs
-   the command as the `vbcdx-control` user, with its full path, `--instance` and `--instance-dir`.
+1. **Register Keyhole.** Enrolment needs a manifest and the release ships none: Keyhole's is the
+   installer's `docs/keyhole-server.md`, published as `docs/manifests/keyhole.json`, and it
+   declares the two routes [Resolve](docs/resolve.md) specifies. With it saved as
+   `keyhole.manifest.json`, `vbcdx-control services add keyhole --url https://127.0.0.1:8444 --csr
+   <link.csr> --cert-out keyhole.crt --manifest <keyhole.manifest.json> --capability resolver`
+   signs the install's certificate request (the CSR is a request, not a secret). `--capability
+   resolver` is the operator's grant that lets Keyhole answer sealed-value resolves — without it
+   the control plane refuses that manifest. Add `--replace` if the control plane already has a
+   `keyhole` service. That line is abridged: run it as the installer's
+   `docs/keyhole-server.md` ("The link certificate") shows, which copies the CSR where the
+   `vbcdx-control` user can read it, installs the manifest, and runs the command as the
+   `vbcdx-control` user, with its full path, `--instance` and `--instance-dir`.
 2. **Give Keyhole the certificate:** `sudo vbcdx install service keyhole-server --version <x.y.z>
    --service-cert keyhole.crt`. Install runs `keyhole check` (certificate, key, KEK, control CA,
    control URL) and starts the unit only if every check passes. `sudo vbcdx doctor --service
    keyhole-server` checks it again at any time.
 3. **Load a test key under the control plane's org id** (`org_…`, not its slug: the control plane
-   asserts that id, and Keyhole finds nothing under any other): the tool, key row and grant with
-   `keyhole load --file`, then the value on standard input with `keyhole keys put`, never on the
-   command line. [`docs/local-store.md`](docs/local-store.md) has the exact commands and how to read
-   the org id.
+   asserts that id, and Keyhole finds nothing under any other): the key row, the tool and the
+   grant with `keyhole keys create`, `keyhole tools create` and `keyhole grants create`.
+   `keyhole grants create` leaves the grant disabled; it resolves only after `keyhole members add`
+   and then `keyhole grants enable`, in that order. `keyhole load --file` instead writes a whole
+   fixture: its grant is already enabled and the fixture's own example agent is its member, so it
+   resolves for that agent as it stands. For your own identity — the user your sidecar signs in
+   as — add its membership with
+   `keyhole members add --org org_… --ws <the workspace your grant is in> --sub usr_…`
+   — `ws_agents` when you made the rows as `docs/local-store.md` shows, `ws_example` for the
+   example fixture; `grants enable` is the only step the two paths do not share.
+   Then put the value on standard input with `keyhole keys put`, never on the command line.
+   [`docs/local-store.md`](docs/local-store.md) has the exact commands and how to read the org id.
 4. **Resolve it through a sidecar.** On an agent host, sign in with `vbcdx config service sidecar
    auth login pw`, then call the tool through the sidecar's socket. The sidecar fetches the sealed
    value, opens it and calls the tool's service itself. vbcdx-core's `docs/tool-calls.md` has the
@@ -135,6 +183,14 @@ The installer writes the settings below for you. Set by hand, they are `SERVICE_
 control plane's tunnel certificate doesn't name its address, `CONTROL_SERVER_NAME`
 ([`docs/resolve.md`](docs/resolve.md), "Setting it up by hand").
 
+The two install modes use different names, and they are not interchangeable. The installer runs
+Keyhole as the service user `vbcdx-keyhole`, with its settings in
+`/etc/vbcdx-keyhole/<instance>/keyhole.env` and its files under the same directory (`default`
+unless the install names an instance). The by-hand layout in [`deploy/systemd/`](deploy/systemd/)
+and the commands in [`docs/local-store.md`](docs/local-store.md) use the user `keyhole` and
+`/etc/keyhole/`. An admin command must run as the user the server runs as, because it opens the
+KEK (`KEK_FILE`), which must be owned by that user and read by no one else.
+
 The KEK the installer makes is a file on the Keyhole host. That's fine for test keys, and only
 for them: [`docs/local-store.md`](docs/local-store.md), "What this protects against", says why.
 
@@ -144,9 +200,10 @@ This release has **one store type, the Local store**. Values live in Keyhole's o
 sealed with the KEK. A key whose store type isn't registered is refused. You manage them with Keyhole's admin
 CLI on the Keyhole host; there is no HTTP route that writes a value or a grant:
 
-- `keyhole keys put` (a value, on standard input) and `keyhole load --file` (tools, key rows,
-  grants): [`docs/local-store.md`](docs/local-store.md);
-- `keyhole grants disable|enable`, `keyhole members add|remove` and `keyhole tools private-allow`:
+- `keyhole keys create`, `keyhole tools create` and `keyhole grants create` (a key row, a tool, a
+  grant), `keyhole keys put` (a value, on standard input) and `keyhole load --file` (a whole
+  fixture at once): [`docs/local-store.md`](docs/local-store.md);
+- `keyhole grants disable|enable|list`, `keyhole members add|remove|list` and `keyhole tools private-allow`:
   [`docs/resolve.md`](docs/resolve.md), which also describes the resolve request, its checks and
   the seal.
 
@@ -168,8 +225,8 @@ A store has to be reachable, and there are two honest answers to how:
 
 | | |
 |---|---|
-| **It's public** | Keyhole reaches the store directly over the network. You allow-list Keyhole's egress addresses on your side. |
-| **Through a Keyhole connector** | The store is private. You enroll a connector — a small agent that runs next to the store and dials **out** to Keyhole, so nothing inbound has to be opened. |
+| **It's public** | The store is reached from the agent environment, through the sidecar (rule 4), never from the Keyhole server. You allow-list your agent hosts' addresses, not Keyhole's. |
+| **Through a Keyhole connector** | The store is private. You enroll a connector — a small agent that runs next to the store and dials **out** over the VBCDX tunnel, so nothing inbound has to be opened and the Keyhole server never opens a connection to it. |
 
 The connector exists because the common case is a vault that is deliberately not on the public
 internet. Asking someone to expose it in order to secure it is the wrong trade.
@@ -179,12 +236,13 @@ internet. Asking someone to expose it in order to secure it is the wrong trade.
 **Not built yet.** The planned wizard is six steps, and each one is allowed to fail in a way you can act on.
 
 1. **Basics** — name the store and point at it.
-2. **How to reach it** — public, or through an enrolled connector. Picking a connector (`edge-01`,
-   say) routes traffic through it rather than direct.
+2. **How to reach it** — public (from the agent environment, via the sidecar), or through an
+   enrolled connector. Picking a connector (`edge-01`, say) routes the store's traffic through it.
 3. **Sign in** — AppRole is the first supported method.
 4. **Secrets** — choose which paths this store exposes.
 5. **Scope** — decide who and what may ask for them.
-6. **Test** — Keyhole actually connects and reports what it found.
+6. **Test** — the connection is tried the way a real read goes (from the agent environment via the
+   sidecar, or through the connector) and reports what it found. The Keyhole server never dials it.
 
 ### Failure is part of the flow, not an afterthought
 
@@ -228,6 +286,12 @@ accounts, plus optional single sign-on through any OpenID Connect provider); Pos
 and the data model behind every screen, with read-only organization and store views and demo data.
 External stores and connectors are planned.
 
+Local accounts are the sign-in Keyhole serves today: self-hosted, needing no identity provider, and
+working. They are not the target. Rule 2 puts one common auth with the control plane, so a
+per-service account store is a transition, not the shape. When `vbcdx-control` owns sign-in, local
+accounts move to it or are redefined by it; this page will name the change when that lands, and until
+then they are what `AUTH_MODE` and `keyhole user create` do here.
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
@@ -254,9 +318,10 @@ binary). It needs no other services: the database is SQLite by default, or Postg
 signs you in, shows who you are and signs you out; stores and connectors come next. Every setting is
 an environment variable; [`.env.example`](.env.example) lists them all.
 
-You need Go (the version in `go.mod`) and Node 22.
+You need Go 1.27.4 or newer (the `go` line in `go.mod`) and Node 22.
 
 ```sh
+git clone https://github.com/VBCDX/keyhole.git && cd keyhole
 (cd web && npm ci && npm run build)    # build the web app into web/dist
 go build -o keyhole ./cmd/keyhole       # embeds web/dist
 ```

@@ -258,10 +258,7 @@ func packed(t *testing.T) (copies []string, sk *SecretKey, pub string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sk, err = GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	sk = GenerateKey()
 	return copies, sk, sk.Public().File()
 }
 
@@ -307,7 +304,7 @@ func TestVerifyRefuses(t *testing.T) {
 		want   string
 	}{
 		{"another key", func(t *testing.T, _ string, pub *string, _, _ *string) {
-			other, _ := GenerateKey()
+			other := GenerateKey()
 			*pub = other.Public().String()
 		}, "not"},
 		{"the same key bytes under another id", func(t *testing.T, _ string, pub *string, _, _ *string) {
@@ -376,7 +373,7 @@ func TestSignRefuses(t *testing.T) {
 		want   string
 	}{
 		{"a key that is not the pinned one", func(_ *testing.T, _ []string, _ *SecretKey, input *[]byte, _ *string) {
-			other, _ := GenerateKey()
+			other := GenerateKey()
 			*input = keyInput(other)
 		}, "does not match the pinned public key"},
 		{"a password line", func(_ *testing.T, _ []string, sk *SecretKey, input *[]byte, _ *string) {
@@ -461,7 +458,7 @@ func TestSignTakesAZeroChecksumKey(t *testing.T) {
 }
 
 func TestSecretKeyFileRoundTrips(t *testing.T) {
-	sk, _ := GenerateKey()
+	sk := GenerateKey()
 	back, err := ParseSecretKey(sk.File())
 	if err != nil {
 		t.Fatal(err)
@@ -498,7 +495,7 @@ func TestKeysOfAnotherAlgorithmAreRefused(t *testing.T) {
 	if _, err := ParsePublicKey(base64.StdEncoding.EncodeToString(raw)); err == nil || !strings.Contains(err.Error(), "not an Ed25519") {
 		t.Fatalf("public key: %v", err)
 	}
-	sk, _ := GenerateKey()
+	sk := GenerateKey()
 	for name, edit := range map[string]func([]byte){
 		"signature algorithm": func(raw []byte) { copy(raw[0:2], "Xx") },
 		"checksum algorithm":  func(raw []byte) { copy(raw[4:6], "Xx") },

@@ -233,6 +233,11 @@ func TestControlKeysRefusals(t *testing.T) {
 		"no data":   func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, `{"error":"x"}`) },
 		"null data": func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, `{"data":null}`) },
 		"not json":  func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, `nope`) },
+		// A body cut off before its declared length: the read fails.
+		"cut off": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "100")
+			_, _ = io.WriteString(w, `{"data":`)
+		},
 		// Valid JSON exactly one byte over the cap: only the cap refuses it.
 		"one byte over": func(w http.ResponseWriter, r *http.Request) {
 			pre, post := `{"data":"`, `"}`

@@ -1,16 +1,14 @@
 package auth
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestPasswordHashRoundTrip(t *testing.T) {
-	h, err := HashPassword("correct horse battery")
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := HashPassword("correct horse battery")
 	if !strings.HasPrefix(h, "$argon2id$v=19$m=19456,t=2,p=1$") {
 		t.Fatalf("unexpected hash format %q", h)
 	}
@@ -20,7 +18,7 @@ func TestPasswordHashRoundTrip(t *testing.T) {
 	if ok, err := VerifyPassword(h, "wrong horse battery"); ok || err != nil {
 		t.Fatalf("wrong password: ok=%v err=%v", ok, err)
 	}
-	h2, _ := HashPassword("correct horse battery")
+	h2 := HashPassword("correct horse battery")
 	if h == h2 {
 		t.Fatal("two hashes of one password must differ (random salt)")
 	}
@@ -144,10 +142,7 @@ func TestBackoff(t *testing.T) {
 }
 
 func TestSealer(t *testing.T) {
-	s, err := NewSealer("a-secret-that-is-long-enough-for-the-check")
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := NewSealer("a-secret-that-is-long-enough-for-the-check")
 	sealed := s.Seal("p", []byte("hello"))
 	if got, err := s.Open("p", sealed); err != nil || string(got) != "hello" {
 		t.Fatalf("Open = %q, %v", got, err)
@@ -160,11 +155,17 @@ func TestSealer(t *testing.T) {
 	if _, err := s.Open("p", string(tampered)); err == nil {
 		t.Fatal("tampered value opened")
 	}
-	other, _ := NewSealer("a-different-secret-that-is-long-enough!!")
+	other := NewSealer("a-different-secret-that-is-long-enough!!")
 	if _, err := other.Open("p", sealed); err == nil {
 		t.Fatal("value opened with a different key")
 	}
-	random, _ := NewSealer("")
+	random := NewSealer("")
+	// Not base64, or shorter than a nonce: malformed, before any decryption.
+	for _, bad := range []string{"!!", "", "AAAA"} {
+		if _, err := s.Open("p", bad); err == nil || err.Error() != "auth: malformed sealed value" {
+			t.Errorf("Open(%q): %v", bad, err)
+		}
+	}
 	if got, err := random.Open("p", random.Seal("p", []byte("x"))); err != nil || string(got) != "x" {
 		t.Fatalf("random-key sealer round trip = %q, %v", got, err)
 	}
@@ -193,5 +194,67 @@ func TestWaiting(t *testing.T) {
 	w.Leave("c")
 	if w.total != 0 || len(w.byKey) != 0 {
 		t.Fatalf("after every Leave: total %d, keys %v", w.total, w.byKey)
+	}
+}
+
+// A password over the limit never matches (and isn't hashed); a hash with a
+// malformed field is refused as malformed, not as a wrong password.
+func TestVerifyPasswordRefusesMalformedInput(t *testing.T) {
+	h := HashPassword("pw")
+	if ok, err := VerifyPassword(h, strings.Repeat("x", MaxPasswordLen+1)); ok || err != nil {
+		t.Fatalf("an over-long password: %v, %v", ok, err)
+	}
+	parts := strings.Split(h, "$")
+	with := func(i int, v string) string {
+		p := append([]string{}, parts...)
+		p[i] = v
+		return strings.Join(p, "$")
+	}
+	for name, bad := range map[string]string{
+		"five fields":       strings.Join(parts[:5], "$"),
+		"another algorithm": with(1, "argon2i"),
+		"no version":        with(2, "v=x"),
+		"another version":   with(2, "v=18"),
+		"bad parameters":    with(3, "m=x,t=2,p=1"),
+		"zero memory":       with(3, "m=0,t=2,p=1"),
+		"too much memory":   with(3, "m=1048577,t=2,p=1"),
+		"zero time":         with(3, "m=19456,t=0,p=1"),
+		"too much time":     with(3, "m=19456,t=17,p=1"),
+		"zero threads":      with(3, "m=19456,t=2,p=0"),
+		"a bad salt":        with(4, "!!"),
+		"a bad key":         with(5, "!!"),
+		"an empty key":      with(5, ""),
+	} {
+		if ok, err := VerifyPassword(bad, "pw"); ok || !errors.Is(err, errMalformedHash) {
+			t.Errorf("%s: %v, %v", name, ok, err)
+		}
+	}
+}
+
+// DelayFor is the delay for a count of failures kept elsewhere (the
+// store's count of an account's failed sign-ins). It is the same curve as
+// Delay, and however large the count it only delays, up to max.
+func TestBackoffDelayFor(t *testing.T) {
+	b := NewBackoff(2, time.Second, 5*time.Second, time.Minute)
+	for failures, want := range []time.Duration{0, 0, time.Second, 2 * time.Second, 4 * time.Second, 5 * time.Second, 5 * time.Second} {
+		if got := b.DelayFor(failures); got != want {
+			t.Fatalf("DelayFor(%d) = %v, want %v", failures, got, want)
+		}
+	}
+	for _, failures := range []int{31, 32, 1000, 1 << 30} {
+		if got := b.DelayFor(failures); got != 5*time.Second {
+			t.Fatalf("DelayFor(%d) = %v, want the 5s cap", failures, got)
+		}
+	}
+	if got := b.DelayFor(-1); got != 0 {
+		t.Fatalf("DelayFor(-1) = %v, want 0", got)
+	}
+	// With no free failures, the first failure delays; none never does.
+	none := NewBackoff(0, time.Second, 5*time.Second, time.Minute)
+	if got := none.DelayFor(0); got != 0 {
+		t.Fatalf("DelayFor(0) with no free failures = %v, want 0", got)
+	}
+	if got := none.DelayFor(1); got != 2*time.Second {
+		t.Fatalf("DelayFor(1) with no free failures = %v, want 2s", got)
 	}
 }

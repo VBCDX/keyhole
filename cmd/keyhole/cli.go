@@ -144,14 +144,22 @@ var columns = regexp.MustCompile(`\s{2,}`)
 func isHelp(arg string) bool { return arg == "-h" || arg == "-help" || arg == "--help" }
 
 // commandHelp is one command's entry from the top-level usage: its first
-// line, `  <command> …`, and the indented lines under it. ok is false for a
-// command the usage doesn't list.
-func commandHelp(cmd string) (text string, ok bool) {
+// line, `  <command> …`, and the indented lines under it. A command with
+// several entries (`keys put`, `keys verify`) gives the one whose second
+// word is sub, else its first entry. ok is false for a command the usage
+// doesn't list.
+func commandHelp(cmd, sub string) (text string, ok bool) {
 	lines := strings.Split(usage, "\n")
 	start := -1
 	for i, l := range lines {
 		fields := strings.Fields(l)
-		if strings.HasPrefix(l, "  ") && !strings.HasPrefix(l, "   ") && len(fields) > 0 && fields[0] == cmd {
+		if !strings.HasPrefix(l, "  ") || strings.HasPrefix(l, "   ") || len(fields) == 0 || fields[0] != cmd {
+			continue
+		}
+		if start < 0 {
+			start = i
+		}
+		if sub != "" && len(fields) > 1 && fields[1] == sub {
 			start = i
 			break
 		}

@@ -48,10 +48,7 @@ func (s *Store) PutLocalValue(ctx context.Context, kek *envelope.KEK, orgID, key
 		if err != nil {
 			return err
 		}
-		envJSON, err := json.Marshal(env)
-		if err != nil {
-			return err
-		}
+		envJSON, _ := json.Marshal(env) // only strings: it can't fail
 		at := millis(now)
 		valueID := newPrefixedID("lkv")
 		if _, err := tx.ExecContext(ctx, s.q(`UPDATE local_key_values SET superseded_at = ?
@@ -61,10 +58,7 @@ func (s *Store) PutLocalValue(ctx context.Context, kek *envelope.KEK, orgID, key
 		if err := s.insertLocalValue(ctx, tx, valueID, orgID, keyID, version, string(envJSON), len(value), at, actorID); err != nil {
 			return err
 		}
-		addr, err := json.Marshal(map[string]any{"localValueId": valueID, "version": version})
-		if err != nil {
-			return err
-		}
+		addr, _ := json.Marshal(map[string]any{"localValueId": valueID, "version": version}) // a string and an int: it can't fail
 		rotated := any(nil)
 		if version > 1 {
 			rotated = at
@@ -81,7 +75,7 @@ func (s *Store) PutLocalValue(ctx context.Context, kek *envelope.KEK, orgID, key
 			(id, org_id, app, shared, type, severity, at, actor_kind, actor_id, actor_label,
 			 subject_kind, subject_id, subject_label, object, result, trk, expire_at)
 			VALUES (?, ?, 'keyhole', FALSE, 'admin', 'ok', ?, 'system', ?, ?, 'key', ?, ?, ?, ?, ?, ?)`),
-			newPrefixedID("ev"), orgID, at, actorID, actorID, keyID, name,
+			newAuditID(now), orgID, at, actorID, actorID, keyID, name,
 			"key "+name, fmt.Sprintf("value written (version %d)", version),
 			newPrefixedID("trk"), millis(now.AddDate(0, 0, retention)))
 		return err
@@ -112,9 +106,10 @@ func (s *Store) insertLocalValue(ctx context.Context, tx *sql.Tx, id, orgID, key
 	return nil
 }
 
-// LocalValue opens the current version of the Local key keyID. It is the
-// key-resolution path and nothing else calls it: no admin query or API
-// response returns a value.
+// LocalValue opens the current version of the Local key keyID. Its callers
+// are the key-resolution path and `keyhole keys verify`, which clears what
+// opened and reports only a count: no admin query or API response returns a
+// value.
 func (s *Store) LocalValue(ctx context.Context, kek *envelope.KEK, orgID, keyID string) ([]byte, int, error) {
 	var raw string
 	var version int

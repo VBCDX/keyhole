@@ -96,7 +96,18 @@ func (s *Server) handleLocalLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if d := s.accountBackoff.Delay(accountKey); d > 0 {
+	// The account's slow-down is the larger of this process's count and the
+	// store's, so a restart, a failover or a second instance doesn't start
+	// a guesser's count again. Unknown emails run the same read and get 0.
+	// A request that has already ended still reads, so a hang-up is
+	// answered as busy below rather than logged as a store failure.
+	failures, err := s.store.SignInFailures(context.WithoutCancel(r.Context()), email, s.now())
+	if err != nil {
+		s.log.Error("reading failed sign-ins failed", "err", err)
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "sign-in is unavailable; try again")
+		return
+	}
+	if d := s.signInDelay(accountKey, failures); d > 0 {
 		if !s.waiting.Enter(addressKey) {
 			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(d.Seconds()))))
 			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many sign-ins waiting; try again later")
@@ -129,10 +140,21 @@ func (s *Server) handleLocalLogin(w http.ResponseWriter, r *http.Request) {
 		s.log.Error("stored password hash is unreadable", "user", userID, "err", err)
 	}
 	<-s.hashSlots
+	afterPasswordCheck(r)
 	if !ok {
 		s.accountLimiter.Fail(clientKey)
 		s.addressLimiter.Fail(addressKey)
 		s.accountBackoff.Fail(accountKey)
+		// Only an existing account gets a row, keyed by its id. The write
+		// outlives the request, so a guesser who hangs up after the check
+		// is still counted. A failed write is logged and answered like any
+		// wrong password: a different answer would tell a guesser the
+		// account exists, and this process has counted it above.
+		if userID != "" {
+			if err := s.store.RecordSignInFailure(context.WithoutCancel(r.Context()), userID, s.now(), failWindow); err != nil {
+				s.log.Error("recording a failed sign-in failed", "err", err)
+			}
+		}
 		s.log.Info("local sign-in failed", "ip", ip)
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "wrong email or password")
 		return
@@ -140,23 +162,40 @@ func (s *Server) handleLocalLogin(w http.ResponseWriter, r *http.Request) {
 	s.accountLimiter.Reset(clientKey)
 	s.addressLimiter.Reset(addressKey)
 	s.accountBackoff.Reset(accountKey)
-	_ = s.store.TouchLocalIdentity(r.Context(), email)
-
-	sess, err := s.startSession(r.Context(), w, r, userID, methodLocal, auth.Identity{})
-	if err != nil {
-		s.log.Error("create session failed", "err", err)
-		writeError(w, http.StatusInternalServerError, "internal", "sign-in failed")
-		return
+	// A count left behind only slows the owner's next sign-in a little, so
+	// a failure here doesn't refuse this one.
+	if err := s.store.ClearSignInFailures(r.Context(), userID); err != nil {
+		s.log.Warn("clearing failed sign-ins failed", "user", userID, "err", err)
 	}
+	// Nothing that outlives the request (the session row and cookie, the
+	// sign-in stamp) is written until every step that can fail has passed.
 	u, err := s.store.GetUser(r.Context(), userID)
 	if err != nil {
 		s.log.Error("load user failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal", "sign-in failed")
 		return
 	}
+	sess, err := s.startSession(r.Context(), w, r, userID, methodLocal, auth.Identity{})
+	if err != nil {
+		s.log.Error("create session failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "sign-in failed")
+		return
+	}
+	_ = s.store.TouchLocalIdentity(r.Context(), email)
 	s.log.Info("local sign-in", "user", userID)
 	writeJSON(w, http.StatusOK, newMe(sess, u))
 }
+
+// signInDelay is how long a sign-in on the account waits: the larger of
+// the delays for this process's count and for the store's count (the
+// store's includes this process's failures, so the two are never added).
+func (s *Server) signInDelay(accountKey string, storedFailures int) time.Duration {
+	return max(s.accountBackoff.Delay(accountKey), s.accountBackoff.DelayFor(storedFailures))
+}
+
+// afterPasswordCheck runs once a sign-in's password has been checked,
+// before anything is recorded; tests use it to hang up at that point.
+var afterPasswordCheck = func(*http.Request) {}
 
 // sleep waits d, or returns ctx's error if it ends first.
 func sleep(ctx context.Context, d time.Duration) error {

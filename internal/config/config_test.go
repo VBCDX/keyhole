@@ -330,10 +330,10 @@ func TestURLErrorsNeverEchoCredentials(t *testing.T) {
 		"suite: userinfo":                     {"SUITE_APPS": "Docs=https://u:CANARY-7@docs.example.com"},
 		"suite: no name":                      {"SUITE_APPS": "https://u:CANARY-8@docs.example.com"},
 		"suite: does not parse":               {"SUITE_APPS": "Docs=https://u:CANARY-9@[::1"},
-		// AC1: a nameless entry whose credentialed URL has "=" in its
+		// A nameless entry whose credentialed URL has "=" in its
 		// query would make the text before that "=" the "name".
 		"suite: nameless, = in the query": {"SUITE_APPS": "https://u:CANARY-10@docs.example.com/?a=b"},
-		// AC2: OIDC_REDIRECT_URL, and a PUBLIC_URL with userinfo
+		// OIDC_REDIRECT_URL, and a PUBLIC_URL with userinfo
 		// behind the expected value.
 		"oidc redirect: userinfo": {"AUTH_MODE": "zitadel", "PUBLIC_URL": "https://keyhole.example.com",
 			"OIDC_ISSUER": "https://auth.example.com", "OIDC_CLIENT_ID": "id", "OIDC_CLIENT_SECRET": "secret",

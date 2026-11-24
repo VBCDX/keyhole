@@ -15,7 +15,7 @@ func (k kindOnly) Value(context.Context, string, string) ([]byte, int, error) {
 	return []byte("v-" + string(k)), 1, nil
 }
 
-// AC1: one registry, by kind; no kind twice, none empty.
+// One registry, by kind; no kind twice, none empty.
 func TestStoreTypesRegistry(t *testing.T) {
 	if _, err := store.NewStoreTypes(kindOnly("a"), kindOnly("a")); err == nil {
 		t.Error("two types for one kind were accepted")

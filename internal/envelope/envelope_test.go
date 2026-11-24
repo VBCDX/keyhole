@@ -239,3 +239,53 @@ func TestAADIsUnambiguous(t *testing.T) {
 		}
 	}
 }
+
+// A wrapped DEK that opens under the KEK but isn't an AES-256 key (a
+// crafted or damaged row) is refused as ErrOpen: the length is checked by
+// the cipher, never trusted.
+func TestOpenRefusesAWrongLengthDEK(t *testing.T) {
+	k, _ := newKEK(t)
+	aad := []byte("org|key|1")
+	good, err := k.Seal(aad, []byte("v"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{0, 7, 31, 33} {
+		e := good
+		nonce := randNonce(k.aead)
+		e.DEK.Wrapped = b64.EncodeToString(k.aead.Seal(nonce, nonce, make([]byte, n), aad))
+		if _, err := k.Open(e, aad); err != ErrOpen {
+			t.Errorf("a %d-byte DEK: %v", n, err)
+		}
+	}
+	// A 32-byte DEK with the wrong data nonce length is refused too.
+	e := good
+	e.Nonce = b64.EncodeToString(make([]byte, 11))
+	if _, err := k.Open(e, aad); err != ErrOpen {
+		t.Errorf("an 11-byte nonce: %v", err)
+	}
+}
+
+// A failure to stat or read the opened KEK file refuses it.
+func TestLoadKEKRefusesAFailingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kek")
+	if err := GenerateKEK(path); err != nil {
+		t.Fatal(err)
+	}
+	broken := errors.New("broken disk")
+	statKEK = func(*os.File) (os.FileInfo, error) { return nil, broken }
+	_, err := LoadKEK(path)
+	statKEK = (*os.File).Stat
+	if !errors.Is(err, broken) {
+		t.Fatalf("a failing stat: %v", err)
+	}
+	readKEK = func(io.Reader) ([]byte, error) { return nil, broken }
+	_, err = LoadKEK(path)
+	readKEK = io.ReadAll
+	if !errors.Is(err, broken) {
+		t.Fatalf("a failing read: %v", err)
+	}
+	if _, err := LoadKEK(path); err != nil {
+		t.Fatalf("the seams restored: %v", err)
+	}
+}

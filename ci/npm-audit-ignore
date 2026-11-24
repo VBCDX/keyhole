@@ -1,0 +1,6 @@
+# Advisories the npm audit gate (ci/npm-audit.mjs) accepts for now.
+# One per line: <GHSA id> <package the advisory is about> <expires YYYY-MM-DD> <reason>
+# An entry stops working after its expiry date, and an entry the audit no
+# longer reports fails the gate until it is removed. Keep each one short
+# and remove it as soon as a fixed version can be installed.
+# No advisory is accepted right now.

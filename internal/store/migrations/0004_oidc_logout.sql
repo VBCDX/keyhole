@@ -1,4 +1,4 @@
--- Single sign-out (issue 9). A Zitadel session records the provider's
+-- Single sign-out. A Zitadel session records the provider's
 -- session ID (the ID token's "sid") and subject, so a back-channel logout
 -- token can find every Keyhole session it ends.
 ALTER TABLE sessions ADD COLUMN oidc_sid TEXT;

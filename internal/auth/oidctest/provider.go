@@ -52,6 +52,15 @@ type Provider struct {
 	// IncludeProfileInIDToken puts email and name in the ID token; when
 	// false they are only available from userinfo, as Zitadel does by default.
 	IncludeProfileInIDToken bool
+	// Discovery, if set, may change the discovery document before it is
+	// served.
+	Discovery func(doc map[string]any)
+	// TokenResponse, if set, may change the token endpoint's reply (drop
+	// id_token, say) before it is served.
+	TokenResponse func(resp map[string]any)
+	// TokenError, if set, makes the token endpoint answer that OAuth error
+	// instead of a token.
+	TokenError string
 }
 
 type grant struct {
@@ -173,7 +182,7 @@ func (p *Provider) signLogout(t testing.TB, signer jose.Signer, sid, sub string,
 }
 
 func (p *Provider) discovery(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, map[string]any{
+	doc := map[string]any{
 		"issuer":                                p.URL,
 		"authorization_endpoint":                p.URL + "/authorize",
 		"token_endpoint":                        p.URL + "/token",
@@ -186,7 +195,11 @@ func (p *Provider) discovery(w http.ResponseWriter, r *http.Request) {
 		"subject_types_supported":               []string{"public"},
 		"id_token_signing_alg_values_supported": []string{"RS256"},
 		"code_challenge_methods_supported":      []string{"S256"},
-	})
+	}
+	if p.Discovery != nil {
+		p.Discovery(doc)
+	}
+	writeJSON(w, doc)
 }
 
 func (p *Provider) jwks(w http.ResponseWriter, r *http.Request) {
@@ -251,6 +264,10 @@ func (p *Provider) token(w http.ResponseWriter, r *http.Request) {
 		tokenError(w, "invalid_client")
 		return
 	}
+	if p.TokenError != "" {
+		tokenError(w, p.TokenError)
+		return
+	}
 	code := r.PostForm.Get("code")
 	p.mu.Lock()
 	g, found := p.codes[code]
@@ -284,9 +301,13 @@ func (p *Provider) token(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]any{
+	resp := map[string]any{
 		"access_token": "at-" + user.Subject, "token_type": "Bearer", "expires_in": 300, "id_token": idToken,
-	})
+	}
+	if p.TokenResponse != nil {
+		p.TokenResponse(resp)
+	}
+	writeJSON(w, resp)
 }
 
 func (p *Provider) userinfo(w http.ResponseWriter, r *http.Request) {

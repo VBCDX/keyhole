@@ -13,8 +13,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib" // registers the "pgx" driver
@@ -80,10 +82,7 @@ func Open(ctx context.Context, rawURL string, opts ...Option) (*Store, error) {
 func open(rawURL string, o openOptions) (*Store, error) {
 	switch {
 	case strings.HasPrefix(rawURL, "postgres://"), strings.HasPrefix(rawURL, "postgresql://"):
-		db, err := sql.Open("pgx", rawURL)
-		if err != nil {
-			return nil, fmt.Errorf("store: %w", err)
-		}
+		db, _ := sql.Open("pgx", rawURL) // pgx's OpenConnector never fails: sql.Open can't
 		return &Store{db: db, dialect: Postgres}, nil
 	case strings.HasPrefix(rawURL, "sqlite://"):
 		path := strings.TrimPrefix(rawURL, "sqlite://")
@@ -108,22 +107,143 @@ func open(rawURL string, o openOptions) (*Store, error) {
 		for _, f := range findings {
 			o.log.Warn(f.Message())
 		}
-		q := url.Values{}
-		for _, p := range []string{"busy_timeout(5000)", "journal_mode(WAL)", "synchronous(NORMAL)", "foreign_keys(1)"} {
-			q.Add("_pragma", p)
-		}
-		// BEGIN IMMEDIATE takes the write lock up front, so a transaction that
-		// reads then writes waits on busy_timeout instead of failing with
-		// SQLITE_BUSY when another writer got there first.
-		q.Set("_txlock", "immediate")
-		db, err := sql.Open("sqlite", "file:"+path+"?"+q.Encode())
-		if err != nil {
-			return nil, fmt.Errorf("store: %w", err)
-		}
+		db, _ := sql.Open("sqlite", sqliteDSN(path)) // the sqlite driver has no OpenConnector: sql.Open can't fail
 		return &Store{db: db, dialect: SQLite}, nil
 	default:
 		return nil, errors.New("store: DATABASE_URL must start with postgres://, postgresql:// or sqlite://")
 	}
+}
+
+// sqliteDSN is the connection string the store opens a SQLite file with.
+// BEGIN IMMEDIATE (_txlock) takes the write lock up front, so a
+// transaction that reads then writes waits on busy_timeout instead of
+// failing with SQLITE_BUSY when another writer got there first.
+func sqliteDSN(path string) string {
+	q := url.Values{}
+	for _, p := range []string{"busy_timeout(5000)", "journal_mode(WAL)", "synchronous(NORMAL)", "foreign_keys(1)"} {
+		q.Add("_pragma", p)
+	}
+	q.Set("_txlock", "immediate")
+	return "file:" + path + "?" + q.Encode()
+}
+
+// OpenReadOnly opens an existing store to read it and nothing else, for
+// checks that must not change what they check (`keyhole keys verify`
+// against a restored backup, or a live store under a running server):
+//   - no migration runs, and the store must already be at exactly this
+//     binary's schema (every migration applied, none unknown), or it is
+//     refused, so a newer binary never reads a schema it doesn't know and
+//     never upgrades one;
+//   - SQLite opens with mode=ro and sets no journal mode; its file modes are
+//     checked (a symlink or another user's file is refused) but not changed,
+//     and the file must exist;
+//   - Postgres sessions run with default_transaction_read_only.
+func OpenReadOnly(ctx context.Context, rawURL string, opts ...Option) (*Store, error) {
+	var o openOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	if o.log == nil {
+		o.log = slog.Default()
+	}
+	s, err := openReadOnly(rawURL, o)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.db.PingContext(ctx); err != nil {
+		s.db.Close()
+		return nil, fmt.Errorf("store: connect %s: %w", s.dialect, err)
+	}
+	if err := s.schemaIsCurrent(ctx); err != nil {
+		s.db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func openReadOnly(rawURL string, o openOptions) (*Store, error) {
+	switch {
+	case strings.HasPrefix(rawURL, "postgres://"), strings.HasPrefix(rawURL, "postgresql://"):
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			return nil, fmt.Errorf("store: %w", err)
+		}
+		q := u.Query()
+		q.Set("default_transaction_read_only", "on")
+		u.RawQuery = q.Encode()
+		db, _ := sql.Open("pgx", u.String()) // as in open: it can't fail
+		return &Store{db: db, dialect: Postgres}, nil
+	case strings.HasPrefix(rawURL, "sqlite://"):
+		path := strings.TrimPrefix(rawURL, "sqlite://")
+		if i := strings.IndexByte(path, '?'); i >= 0 {
+			path = path[:i]
+		}
+		if path == "" {
+			return nil, errors.New("store: sqlite URL has no file path")
+		}
+		if _, err := os.Stat(path); err != nil {
+			return nil, fmt.Errorf("store: %w", err)
+		}
+		findings, err := SQLitePermissions(path, o.dataDir, false)
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range findings {
+			o.log.Warn(f.Message())
+		}
+		q := url.Values{}
+		q.Set("mode", "ro")
+		for _, p := range []string{"busy_timeout(5000)", "foreign_keys(1)"} {
+			q.Add("_pragma", p)
+		}
+		db, _ := sql.Open("sqlite", "file:"+path+"?"+q.Encode()) // as in open: it can't fail
+		return &Store{db: db, dialect: SQLite}, nil
+	default:
+		return nil, errors.New("store: DATABASE_URL must start with postgres://, postgresql:// or sqlite://")
+	}
+}
+
+// schemaIsCurrent refuses a store whose applied migrations aren't exactly
+// this binary's.
+func (s *Store) schemaIsCurrent(ctx context.Context) error {
+	ms := migrations
+	want := map[int]bool{}
+	for _, m := range ms {
+		want[m.version] = true
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT version FROM schema_migrations")
+	if err != nil {
+		return fmt.Errorf("store: read the schema version (is this a Keyhole store?): %w", err)
+	}
+	defer rows.Close()
+	have := map[int]bool{}
+	for rows.Next() {
+		var v int
+		if err := rows.Scan(&v); err != nil {
+			return err
+		}
+		have[v] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	var missing, unknown []string
+	for v := range want {
+		if !have[v] {
+			missing = append(missing, strconv.Itoa(v))
+		}
+	}
+	for v := range have {
+		if !want[v] {
+			unknown = append(unknown, strconv.Itoa(v))
+		}
+	}
+	sort.Strings(missing)
+	sort.Strings(unknown)
+	if len(missing) > 0 || len(unknown) > 0 {
+		return fmt.Errorf("store: the schema isn't this release's (not applied: [%s]; unknown to this release: [%s]); read it with the keyhole release that wrote it, nothing was changed", strings.Join(missing, " "), strings.Join(unknown, " "))
+	}
+	return nil
 }
 
 // Dialect reports which database is in use.
@@ -161,9 +281,7 @@ const base62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 // underscore and 16 random base62 characters ("u_3fK9…").
 func newPrefixedID(prefix string) string {
 	var buf [16]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		panic(err) // crypto/rand.Read never fails on supported platforms
-	}
+	_, _ = rand.Read(buf[:]) // crypto/rand.Read never fails (Go 1.24+)
 	b := make([]byte, 0, len(prefix)+1+len(buf))
 	b = append(b, prefix...)
 	b = append(b, '_')
@@ -171,6 +289,66 @@ func newPrefixedID(prefix string) string {
 		b = append(b, base62[int(c)%len(base62)])
 	}
 	return string(b)
+}
+
+// auditIDSeqMax is the largest per-millisecond counter an audit id carries, in
+// the six digits newAuditID formats it with: a full counter carries into the
+// millisecond field, so two ids never share an ordered prefix.
+const auditIDSeqMax = 999999
+
+// auditClock is the clock audit ids are minted from. It is package state, not
+// a Store field: every store and every org of one process writes audit rows,
+// and one clock is what keeps their ids in insertion order.
+var auditClock struct {
+	mu  sync.Mutex
+	ms  int64
+	seq int
+}
+
+// newAuditID returns an audit row's id: "ev_", the millisecond it runs in and
+// a per-millisecond counter as fixed-width decimal digits (13 and 6, so that
+// "9" cannot sort after "10"), then 12 random base62 characters — about 71
+// bits — to keep the id unguessable.
+//
+// ListAuditEvents sorts and pages by (at DESC, id DESC), and one millisecond
+// can hold several rows, so this prefix is what puts those rows in insertion
+// order. It is decimal because ASCII digits compare in order under every
+// collation, where a mixed-case base62 part would let a linguistic Postgres
+// collation reorder two ids.
+//
+// The clock only moves forward, so a now earlier than the last id's cannot
+// reorder later rows, and a counter that fills its digits carries into the
+// millisecond field rather than repeating a prefix. Rows written by two
+// processes in the same millisecond can still come back in either order:
+// nothing in one process sees the other's counter, and the id stays a total
+// order for paging either way.
+func newAuditID(now time.Time) string {
+	ms := now.UnixMilli()
+	auditClock.mu.Lock()
+	switch {
+	case ms > auditClock.ms:
+		auditClock.ms, auditClock.seq = ms, 0
+	case auditClock.seq == auditIDSeqMax:
+		auditClock.ms++
+		auditClock.seq = 0
+	default:
+		auditClock.seq++
+	}
+	ms, seq := auditClock.ms, auditClock.seq
+	auditClock.mu.Unlock()
+	return fmt.Sprintf("ev_%013d%06d%s", ms, seq, randomBase62(12))
+}
+
+// randomBase62 returns n random base62 characters. Modulo biases the
+// distribution slightly, as newPrefixedID's does: the characters are there to
+// make an id unguessable, not to be uniform.
+func randomBase62(n int) string {
+	buf := make([]byte, n)
+	_, _ = rand.Read(buf) // crypto/rand.Read never fails (Go 1.24+)
+	for i, c := range buf {
+		buf[i] = base62[int(c)%len(base62)]
+	}
+	return string(buf)
 }
 
 func millis(t time.Time) int64 { return t.UnixMilli() }
@@ -465,6 +643,91 @@ func (s *Store) EndOIDCSessions(ctx context.Context, jti string, expires time.Ti
 		return err
 	})
 	return n, err
+}
+
+// ErrReplayedAssertion is RememberAssertionJTI's answer for a jti it
+// already holds.
+var ErrReplayedAssertion = errors.New("store: assertion jti already used")
+
+// RememberAssertionJTI records the jti of an accepted control-plane
+// assertion until until, in one statement: a jti already held is refused
+// with ErrReplayedAssertion and nothing is written. Every instance on this
+// store, and every restart, sees it.
+func (s *Store) RememberAssertionJTI(ctx context.Context, jti string, until time.Time) error {
+	res, err := s.db.ExecContext(ctx, s.q(
+		"INSERT INTO assertion_jtis (jti, expires_at) VALUES (?, ?) ON CONFLICT (jti) DO NOTHING"),
+		jti, millis(until))
+	if err != nil {
+		return err
+	}
+	added, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if added != 1 {
+		return ErrReplayedAssertion
+	}
+	return nil
+}
+
+// DeleteExpiredAssertionJTIs forgets the jtis of assertions that can no
+// longer verify; such an assertion would be refused as expired anyway.
+func (s *Store) DeleteExpiredAssertionJTIs(ctx context.Context, now time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, s.q("DELETE FROM assertion_jtis WHERE expires_at <= ?"), millis(now))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// SignInFailures is how many recent failed sign-ins the local account with
+// this email has, as of now: 0 for an unknown email, an account with none,
+// or failures older than their window. Known and unknown emails run the
+// same one statement.
+func (s *Store) SignInFailures(ctx context.Context, email string, now time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, s.q(
+		"SELECT b.failures FROM signin_backoff b JOIN identities i ON i.user_id = b.user_id "+
+			"WHERE i.provider = ? AND i.connection_id = '' AND i.subject = ? AND b.forget_at > ?"),
+		ProviderPassword, email, millis(now)).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// RecordSignInFailure counts one failed sign-in on userID in one
+// statement: it starts again at 1 when the last failure's window has
+// ended, and each failure pushes the window to now plus window, as the
+// in-memory slow-down does.
+func (s *Store) RecordSignInFailure(ctx context.Context, userID string, now time.Time, window time.Duration) error {
+	_, err := s.db.ExecContext(ctx, s.q(
+		"INSERT INTO signin_backoff (user_id, failures, forget_at) VALUES (?, 1, ?) "+
+			"ON CONFLICT (user_id) DO UPDATE SET "+
+			"failures = CASE WHEN signin_backoff.forget_at <= ? THEN 1 ELSE signin_backoff.failures + 1 END, "+
+			"forget_at = excluded.forget_at"),
+		userID, millis(now.Add(window)), millis(now))
+	return err
+}
+
+// ClearSignInFailures forgets userID's failed sign-ins after a successful
+// one.
+func (s *Store) ClearSignInFailures(ctx context.Context, userID string) error {
+	_, err := s.db.ExecContext(ctx, s.q("DELETE FROM signin_backoff WHERE user_id = ?"), userID)
+	return err
+}
+
+// DeleteExpiredSignInFailures forgets failed sign-ins whose window ended;
+// SignInFailures already ignores them.
+func (s *Store) DeleteExpiredSignInFailures(ctx context.Context, now time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, s.q("DELETE FROM signin_backoff WHERE forget_at <= ?"), millis(now))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // DeleteExpiredLogoutJTIs forgets logout token IDs whose tokens expired

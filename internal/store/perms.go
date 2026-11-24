@@ -122,6 +122,36 @@ func sameDir(a, b string) bool {
 	return err1 == nil && err2 == nil && filepath.Clean(aa) == filepath.Clean(bb)
 }
 
+// fstat and fchmod are the two calls tighten makes on the file it opened.
+// Neither fails on a file this process just opened (fchmod only on a
+// read-only mount), so the tests replace them to reach those refusals.
+var (
+	fstat  = (*os.File).Stat
+	fchmod = (*os.File).Chmod
+)
+
+// openRefusal says why tighten couldn't open p (any error but ENOENT).
+func openRefusal(p string, err error) error {
+	switch {
+	case errors.Is(err, syscall.ELOOP):
+		return fmt.Errorf("%w: %s is a symlink", ErrForeignFile, p)
+	case errors.Is(err, syscall.ENOTDIR):
+		// O_DIRECTORY|O_NOFOLLOW on a symlink fails ENOTDIR on Linux. The
+		// open already refused; lstat only picks the message.
+		if fi, lerr := os.Lstat(p); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s is a symlink", ErrForeignFile, p)
+		}
+		return fmt.Errorf("%w: %s is not a directory", ErrForeignFile, p)
+	case errors.Is(err, os.ErrPermission):
+		return permissionRefusal(p, err)
+	case errors.Is(err, syscall.ENXIO):
+		// A unix socket (or a FIFO/device with no other end) can't be opened.
+		return fmt.Errorf("%w: %s is not a regular file (a socket or device)", ErrForeignFile, p)
+	default:
+		return fmt.Errorf("store: %s: %w", p, err)
+	}
+}
+
 // tighten opens p without following a symlink, checks what it opened, and
 // with fix takes group and other bits off it. A p that doesn't exist yet is
 // fine (keyhole creates it under umask 077).
@@ -131,28 +161,14 @@ func tighten(p string, isDir, fix bool) (*PermFinding, error) {
 		flags |= syscall.O_DIRECTORY
 	}
 	f, err := os.OpenFile(p, flags, 0)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
-	case errors.Is(err, syscall.ELOOP):
-		return nil, fmt.Errorf("%w: %s is a symlink", ErrForeignFile, p)
-	case errors.Is(err, syscall.ENOTDIR):
-		// O_DIRECTORY|O_NOFOLLOW on a symlink fails ENOTDIR on Linux. The
-		// open already refused; lstat only picks the message.
-		if fi, lerr := os.Lstat(p); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("%w: %s is a symlink", ErrForeignFile, p)
-		}
-		return nil, fmt.Errorf("%w: %s is not a directory", ErrForeignFile, p)
-	case errors.Is(err, os.ErrPermission):
-		return nil, permissionRefusal(p, err)
-	case errors.Is(err, syscall.ENXIO):
-		// A unix socket (or a FIFO/device with no other end) can't be opened.
-		return nil, fmt.Errorf("%w: %s is not a regular file (a socket or device)", ErrForeignFile, p)
-	case err != nil:
-		return nil, fmt.Errorf("store: %s: %w", p, err)
+	}
+	if err != nil {
+		return nil, openRefusal(p, err)
 	}
 	defer f.Close()
-	fi, err := f.Stat()
+	fi, err := fstat(f)
 	if err != nil {
 		return nil, fmt.Errorf("store: %s: %w", p, err)
 	}
@@ -179,7 +195,7 @@ func tighten(p string, isDir, fix bool) (*PermFinding, error) {
 	}
 	finding := &PermFinding{Path: p, OldMode: perm, NewMode: want, Since: fi.ModTime(), IsDir: isDir}
 	if fix {
-		if err := f.Chmod(want); err != nil {
+		if err := fchmod(f, want); err != nil {
 			return nil, fmt.Errorf("store: tightening %s: %w", p, err)
 		}
 		finding.Fixed = true

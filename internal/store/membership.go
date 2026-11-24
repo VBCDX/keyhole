@@ -130,7 +130,7 @@ func (s *Store) memberChange(ctx context.Context, orgID, wsID, kind, id, actorID
 			(id, org_id, workspace_id, app, shared, type, severity, at, actor_kind, actor_id, actor_label,
 			 subject_kind, subject_id, subject_label, object, result, trk, expire_at)
 			VALUES (?, ?, ?, 'keyhole', FALSE, 'admin', 'ok', ?, 'system', ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-			newPrefixedID("ev"), orgID, wsID, at, actorID, actorID, kind, id, id,
+			newAuditID(now), orgID, wsID, at, actorID, actorID, kind, id, id,
 			kind+" "+id+" in workspace "+wsID, what, newPrefixedID("trk"), millis(now.AddDate(0, 0, retention))); err != nil {
 			return err
 		}

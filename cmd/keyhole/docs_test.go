@@ -76,6 +76,8 @@ func TestDocumentedExampleLoadsAndIsGeneric(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Deployment names are checked by the CI step "no deployment names in
+	// the docs", which isn't shipped; listing them here would publish them.
 	for _, bad := range []string{"192.168."} {
 		if strings.Contains(strings.ToLower(string(raw)), strings.ToLower(bad)) {
 			t.Errorf("the example names %q", bad)
@@ -159,7 +161,8 @@ func TestUserFacingDocsCarryNoTrackerRefs(t *testing.T) {
 		}
 	}
 	// In the shipped config nothing legitimate is a bare card or phase id
-	// (P2, K1): those mean something only to the private tracker.
+	// (one capital P or K and one digit): those mean something only to a
+	// private tracker.
 	phase := regexp.MustCompile(`\b[PK][0-9]\b`)
 	for _, f := range config {
 		b, err := os.ReadFile(f)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 )
@@ -554,13 +555,54 @@ func clampLimit(n int) int {
 // ---------------------------------------------------------------------------
 // Tools.
 
-// ToolInput is one input of a tool action.
+// ToolInput is one input of a tool action. Name is the HTTP parameter's
+// name: a path placeholder {x} is the path input named x. In says where it
+// goes: "path", "query" or "body". It is required on every new version;
+// a version stored before it has none, and EffectiveIn infers one.
 type ToolInput struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Type        string `json:"type"`
 	Required    bool   `json:"required"`
+	In          string `json:"in,omitempty"`
 	Description string `json:"description,omitempty"`
+}
+
+// The places an input can go.
+const (
+	InPath  = "path"
+	InQuery = "query"
+	InBody  = "body"
+)
+
+// EffectiveIn is where in goes on a call of action a: its In when that is
+// path, query or body, or else (a version stored without one, or a value
+// that isn't one of the three) the path when a's path has the placeholder
+// {name}, else the query on GET and DELETE and the body otherwise.
+// inferred reports the second case. A placeholder no input is named for
+// (an old upper-case one) is left unfilled, and the sidecar refuses the
+// call.
+func EffectiveIn(a ToolAction, in ToolInput) (where string, inferred bool) {
+	switch in.In {
+	case InPath, InQuery, InBody:
+		return in.In, false
+	}
+	// No in, or a stored value that isn't one of the three (publishing
+	// refuses that, but a row could carry it): inferred, never relayed.
+	// Two things only an old or hand-written row can reach: a stored path
+	// is relayed even if no placeholder names the input, and inference
+	// gives path to a same-named input whatever its type. Publishing
+	// refuses both; the sidecar refuses an unplaced or non-scalar path
+	// argument at tools/call.
+	for _, p := range placeholders(a.Path) {
+		if p == in.Name {
+			return InPath, true
+		}
+	}
+	if a.Method == "GET" || a.Method == "DELETE" {
+		return InQuery, true
+	}
+	return InBody, true
 }
 
 // ToolAction is one HTTP call a tool may make.
@@ -645,12 +687,37 @@ type ToolVersion struct {
 	PublishedBy Ref
 }
 
+// changesList reads a version's changes: a list of strings (fixtures,
+// `tools create|publish`), or the object SetToolPrivateAllow writes
+// ({"privateAllow": {"from": …, "to": …}}), shown as one "FIELD changed"
+// line per field. Anything else, or none, is no changes.
+func changesList(raw json.RawMessage) []string {
+	var list []string
+	if json.Unmarshal(raw, &list) == nil {
+		return list
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return nil
+	}
+	for field := range obj {
+		list = append(list, field+" changed")
+	}
+	slices.Sort(list)
+	return list
+}
+
 // ListToolVersions lists a tool's published versions, newest first.
 func (s *Store) ListToolVersions(ctx context.Context, orgID, toolID string) ([]ToolVersion, error) {
 	return list(ctx, s, func(r rowScanner) (ToolVersion, error) {
 		var v ToolVersion
-		return v, r.Scan(&v.ID, &v.ToolID, &v.Version, jsonInto{&v.Snapshot}, jsonInto{&v.Changes},
-			at{&v.PublishedAt}, &v.PublishedBy.Kind, &v.PublishedBy.ID)
+		var changes json.RawMessage
+		if err := r.Scan(&v.ID, &v.ToolID, &v.Version, jsonInto{&v.Snapshot}, rawJSON{&changes},
+			at{&v.PublishedAt}, &v.PublishedBy.Kind, &v.PublishedBy.ID); err != nil {
+			return v, err
+		}
+		v.Changes = changesList(changes)
+		return v, nil
 	}, `SELECT id, tool_id, version, snapshot, changes, published_at, published_by_kind, published_by_id
 	      FROM tool_versions WHERE org_id = ? AND tool_id = ? ORDER BY version DESC`, orgID, toolID)
 }
@@ -759,13 +826,25 @@ func mergeGrantSlots(grants []Grant, slots []grantSlot) {
 
 // ListGrants lists the tools granted to a workspace.
 func (s *Store) ListGrants(ctx context.Context, orgID, workspaceID string) ([]Grant, error) {
+	return s.listGrants(ctx, "g.org_id = ? AND g.workspace_id = ?", orgID, workspaceID)
+}
+
+// ListOrgGrants lists the grants of every workspace of an organization, by
+// workspace, then as ListGrants orders them.
+func (s *Store) ListOrgGrants(ctx context.Context, orgID string) ([]Grant, error) {
+	return s.listGrants(ctx, "g.org_id = ?", orgID)
+}
+
+// listGrants reads the grants matching where (over grants g) with their
+// slots. where is one of the two fixed conditions above, never caller text.
+func (s *Store) listGrants(ctx context.Context, where string, args ...any) ([]Grant, error) {
 	grants, err := list(ctx, s, func(r rowScanner) (Grant, error) {
 		g := Grant{SlotMap: map[string]*string{}}
 		return g, r.Scan(&g.ID, &g.WorkspaceID, &g.ToolID, intOrNil{&g.PinnedVersion}, boolean{&g.Enabled},
 			&g.PerMinute, at{&g.GrantedAt}, &g.GrantedBy.Kind, &g.GrantedBy.ID, at{&g.UpdatedAt}, &g.Rev)
-	}, `SELECT id, workspace_id, tool_id, pinned_version, enabled, per_minute, granted_at, granted_by_kind,
-	           granted_by_id, updated_at, rev
-	      FROM grants WHERE org_id = ? AND workspace_id = ? ORDER BY granted_at, id`, orgID, workspaceID)
+	}, `SELECT g.id, g.workspace_id, g.tool_id, g.pinned_version, g.enabled, g.per_minute, g.granted_at,
+	           g.granted_by_kind, g.granted_by_id, g.updated_at, g.rev
+	      FROM grants g WHERE `+where+` ORDER BY g.workspace_id, g.granted_at, g.id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -773,7 +852,7 @@ func (s *Store) ListGrants(ctx context.Context, orgID, workspaceID string) ([]Gr
 		var x grantSlot
 		return x, r.Scan(&x.grantID, &x.name, text{&x.keyID})
 	}, `SELECT gs.grant_id, gs.slot, gs.key_id FROM grant_slots gs JOIN grants g ON g.id = gs.grant_id
-	     WHERE g.org_id = ? AND g.workspace_id = ? ORDER BY gs.grant_id, gs.slot`, orgID, workspaceID)
+	     WHERE `+where+` ORDER BY gs.grant_id, gs.slot`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1120,11 +1199,19 @@ type AuditFilter struct {
 	ActorID     string
 	SubjectID   string
 	Type        string
-	Before      time.Time // only events strictly before this time (paging)
-	Limit       int       // default and maximum 500
+	// Before pages: only events after this row in the list's own order
+	// (at DESC, id DESC). Set BeforeID to that row's ID too — without it, a
+	// time several rows share would drop the rest of them from the next page.
+	// A Before with no BeforeID means only events strictly before that time.
+	Before   time.Time
+	BeforeID string
+	// Limit is the page size: default and maximum 500.
+	Limit int
 }
 
-// ListAuditEvents lists an organization's audit events, newest first.
+// ListAuditEvents lists an organization's audit events, newest first. Page it
+// with the last row's At as Before and its ID as BeforeID: several rows can
+// share one millisecond, and (at, id) is the order this query sorts by.
 func (s *Store) ListAuditEvents(ctx context.Context, orgID string, f AuditFilter) ([]AuditEvent, error) {
 	query := `SELECT id, org_id, workspace_id, app, shared, type, severity, at, actor_kind, actor_id, actor_label,
 	                 actor_via_kind, actor_via_id, actor_via_label, subject_kind, subject_id, subject_label, object,
@@ -1140,8 +1227,15 @@ func (s *Store) ListAuditEvents(ctx context.Context, orgID string, f AuditFilter
 		}
 	}
 	if !f.Before.IsZero() {
-		query += " AND at < ?"
-		args = append(args, millis(f.Before))
+		// Keyset paging: the one row order this query sorts by, not just its
+		// time, so a millisecond several rows share pages past all of them.
+		if f.BeforeID != "" {
+			query += " AND (at < ? OR (at = ? AND id < ?))"
+			args = append(args, millis(f.Before), millis(f.Before), f.BeforeID)
+		} else {
+			query += " AND at < ?"
+			args = append(args, millis(f.Before))
+		}
 	}
 	query += " ORDER BY at DESC, id DESC LIMIT ?"
 	args = append(args, clampLimit(f.Limit))

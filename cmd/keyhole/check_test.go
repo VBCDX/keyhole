@@ -244,7 +244,7 @@ func TestEnvFileErrorsNeverEchoThePathOrAKey(t *testing.T) {
 		"missing":         {filepath.Join(dir, "missing-"+pathCanary), "can't be opened"},
 		"a symlink":       {link, "can't be opened"},
 		"a FIFO":          {fifo, "not a regular file"},
-		"a directory":     {dir, ""},
+		"a directory":     {dir, "not a regular file"},
 		"writable":        {file("writable", "A=1\n", 0o666), "must not be able to write"},
 		"too large":       {file("large", "A="+strings.Repeat("x", envFileMax)+"\n", 0o600), "larger than"},
 		"a control char":  {file("ctl", keyCanary+"=1\x00\n", 0o600), "line 1 has a control character"},
@@ -254,11 +254,13 @@ func TestEnvFileErrorsNeverEchoThePathOrAKey(t *testing.T) {
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			err := run(context.Background(), []string{"--env-file", c.path, "check"}, nil, &bytes.Buffer{}, nil)
+			var out bytes.Buffer
+			err := run(context.Background(), []string{"--env-file", c.path, "check"}, nil, &out, nil)
 			if err == nil {
 				t.Fatal("accepted")
 			}
-			msg := err.Error()
+			// What reaches the operator: the error and anything printed.
+			msg := err.Error() + "\n" + out.String()
 			if !strings.Contains(msg, "--env-file") || !strings.Contains(msg, c.says) {
 				t.Errorf("%q doesn't say --env-file … %q", msg, c.says)
 			}
@@ -266,6 +268,25 @@ func TestEnvFileErrorsNeverEchoThePathOrAKey(t *testing.T) {
 				t.Errorf("echoed the path or a key: %q", msg)
 			}
 		})
+	}
+}
+
+// A key that the environment refuses is reported
+// without its name, whatever the setenv error says.
+func TestASetenvFailureNamesNoKey(t *testing.T) {
+	const keyCanary = "ghp_KeyCanary5551234567"
+	p := filepath.Join(t.TempDir(), "env")
+	write(t, p, keyCanary+"=1\n")
+	// Exactly the fixed message: nothing of the key, in any case or part.
+	err := applyEnvFile(p, func(k, _ string) error { return fmt.Errorf("refused %s", k) })
+	if want := "--env-file: setting a key from it failed"; err == nil || err.Error() != want {
+		t.Fatalf("err %q, want %q", err, want)
+	}
+	// The errno of a real setenv failure is kept, so the cause is still
+	// told, and nothing else of the SyscallError (exactly these two lines).
+	err = applyEnvFile(p, func(string, string) error { return os.NewSyscallError("setenv", syscall.EINVAL) })
+	if want := "--env-file: setting a key from it failed\n" + syscall.EINVAL.Error(); err == nil || err.Error() != want {
+		t.Fatalf("err %q, want %q", err, want)
 	}
 }
 
@@ -288,7 +309,7 @@ func TestEnvFileRefusals(t *testing.T) {
 		"DEL":                "A=1\x7f\n",
 		"escape":             "A=\x1b[0m\n",
 		"UTF-8 BOM":          "\ufeffDATA_DIR=/x\n",
-		// AC3: more systemd-parity rows.
+		// More systemd-parity rows.
 		"CR CR LF":              "A=1\r\r\n",
 		"NBSP in a key":         "DATA\u00a0DIR=/x\n",
 		"NBSP leading a line":   "\u00a0DATA_DIR=/x\n",
@@ -572,9 +593,12 @@ func TestEveryCommandOpensTheStoreThroughOpenStore(t *testing.T) {
 			})
 		}
 	}
-	// The 8 commands that open it: serve, seedCmd, userCmd, keysCmd,
-	// grantsCmd, membersCmd, loadCmd, toolsCmd.
-	if calls != 8 {
-		t.Errorf("%d openStore calls, want 8 (a command added or dropped? update this count)", calls)
+	// The 11 call sites that open it: serve, seedCmd, userCmd, keysCmd
+	// (put), grantsCmd, grantsCreate, membersCmd, loadCmd, toolsCmd
+	// (private-allow), toolsWrite (tools create|publish) and adminCreate
+	// (orgs, workspaces and keys create). (keys verify, members list and
+	// grants list open it read-only, with store.OpenReadOnly.)
+	if calls != 11 {
+		t.Errorf("%d openStore calls, want 11 (a command added or dropped? update this count)", calls)
 	}
 }

@@ -1,6 +1,6 @@
 // Package seal encrypts a resolved value to the sidecar that asked for it.
 // docs/resolve.md is the specification the
-// sidecar side (vbcdx-core, P4) implements.
+// sidecar side (vbcdx-core) implements.
 //
 // The sidecar sends a fresh X25519 public key with each request. Keyhole
 // makes its own fresh X25519 key, derives an AES-256-GCM key with
@@ -125,14 +125,11 @@ func To(recipient string, aad, plaintext []byte) (Sealed, error) {
 	if err != nil {
 		return Sealed{}, ErrKey
 	}
-	esk, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return Sealed{}, err
-	}
+	// crypto/rand never fails (since Go 1.24 a failure crashes the
+	// program), so neither call has an error to handle.
+	esk, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	nonce := make([]byte, 12)
-	if _, err := rand.Read(nonce); err != nil {
-		return Sealed{}, err
-	}
+	_, _ = rand.Read(nonce)
 	return sealWith(esk, nonce, rk, aad, plaintext)
 }
 
@@ -143,11 +140,8 @@ func sealWith(esk *ecdh.PrivateKey, nonce []byte, rk *ecdh.PublicKey, aad, plain
 	if err != nil {
 		return Sealed{}, ErrKey // a low-order point gives an all-zero secret
 	}
-	aead, err := derive(shared, rk.Bytes(), esk.PublicKey().Bytes())
+	aead := derive(shared, rk.Bytes(), esk.PublicKey().Bytes())
 	clear(shared)
-	if err != nil {
-		return Sealed{}, err
-	}
 	if len(nonce) != aead.NonceSize() {
 		return Sealed{}, errors.New("seal: a nonce must be 12 bytes")
 	}
@@ -159,7 +153,8 @@ func sealWith(esk *ecdh.PrivateKey, nonce []byte, rk *ecdh.PublicKey, aad, plain
 	}, nil
 }
 
-// Open is the recipient's side, used by tests and as the reference for P4.
+// Open is the recipient's side, used by tests and as the reference for the
+// sidecar's implementation.
 func Open(sk *ecdh.PrivateKey, s Sealed, aad []byte) ([]byte, error) {
 	if s.Alg != Alg {
 		return nil, ErrOpen
@@ -178,9 +173,9 @@ func Open(sk *ecdh.PrivateKey, s Sealed, aad []byte) ([]byte, error) {
 	if err != nil {
 		return nil, ErrOpen
 	}
-	aead, err := derive(shared, sk.PublicKey().Bytes(), epk)
+	aead := derive(shared, sk.PublicKey().Bytes(), epk)
 	clear(shared)
-	if err != nil || len(nonce) != aead.NonceSize() {
+	if len(nonce) != aead.NonceSize() {
 		return nil, ErrOpen
 	}
 	pt, err := aead.Open(nil, nonce, ct, aad)
@@ -191,17 +186,14 @@ func Open(sk *ecdh.PrivateKey, s Sealed, aad []byte) ([]byte, error) {
 }
 
 // derive is HKDF-SHA256(ikm = shared, salt = recipient ‖ ephemeral,
-// info = Info) → a 32-byte AES-256-GCM key.
-func derive(shared, recipient, ephemeral []byte) (cipher.AEAD, error) {
+// info = Info) → a 32-byte AES-256-GCM key. None of the three steps can
+// fail: HKDF-SHA256 refuses only a length over 255·32 bytes, AES only a key
+// that isn't 16, 24 or 32 bytes, and GCM only a block that isn't 16 bytes.
+func derive(shared, recipient, ephemeral []byte) cipher.AEAD {
 	salt := append(append([]byte{}, recipient...), ephemeral...)
-	key, err := hkdf.Key(sha256.New, shared, salt, Info, 32)
-	if err != nil {
-		return nil, err
-	}
+	key, _ := hkdf.Key(sha256.New, shared, salt, Info, 32)
 	defer clear(key)
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCM(block)
+	block, _ := aes.NewCipher(key)
+	aead, _ := cipher.NewGCM(block)
+	return aead
 }

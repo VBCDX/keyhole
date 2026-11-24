@@ -1,11 +1,14 @@
 # Keyhole — connect-a-store flows
 
 Specification for connecting an **OpenBao** store to Keyhole, covering both routes and the failure
-states that matter. Derived from the Flows 2 & 3 design walkthrough.
+states that matter. Derived from the Flows 2 & 3 design walkthrough. **Not built yet.**
+
+Both routes follow rule 4: a connection to the store leaves from the agent environment (via the
+sidecar) or from the connector, **never from the Keyhole server**.
 
 Two flows are described, and they share every step except step 2:
 
-- **Flow 2 — public store.** Keyhole reaches OpenBao directly. Includes the sealed-vault detour,
+- **Flow 2 — public store.** OpenBao is reached from the agent environment, via the sidecar. Includes the sealed-vault detour,
   because a restarted vault is sealed and that is the normal case, not an exception.
 - **Flow 3 — private store via connector.** Traffic routes through an enrolled Keyhole connector.
 
@@ -25,15 +28,16 @@ rather than a setting:
 
 ### "It's public"
 
-Keyhole connects directly. The user allow-lists Keyhole's egress addresses on their side.
+The store is reached from the agent environment, via the sidecar. The user allow-lists their agent
+hosts' addresses on their side, not Keyhole's.
 
 Appropriate when the store already accepts traffic from outside. **It must be explicit** — nothing
 should silently attempt a direct connection to something the user believes is private.
 
 ### "Through a Keyhole connector"
 
-Traffic routes through an enrolled connector that runs next to the store and dials **out** to
-Keyhole.
+Traffic routes through an enrolled connector that runs next to the store and dials **out** over the
+VBCDX tunnel. Nothing inbound is opened, and the Keyhole server never connects to it.
 
 The user picks from their enrolled connectors — `edge-01` and so on. If they have none, this is
 where they enroll one.
@@ -57,7 +61,8 @@ eventually leak something nobody remembered was reachable.
 
 ## Step 6 — Test
 
-Keyhole connects for real and reports what it found. A store that passes is marked **healthy**.
+The connection is tried for real, by the route a read would take (the sidecar, or the connector), and
+the result is reported. A store that passes is marked **healthy**.
 
 This step exists to be *capable of failing*. A test that always passes tells you nothing, and the
 two failures below are the ones worth designing for.

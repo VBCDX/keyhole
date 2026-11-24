@@ -132,7 +132,7 @@ func TestSilentSignInLoginRequiredDoesNotLoop(t *testing.T) {
 
 // The marker is short-lived: once it expires one more silent attempt is made.
 func TestSilentSignInMarkerIsShortLived(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthZitadel, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthZitadel, nil)
 	res := h.do(h.client(), http.MethodGet, "/auth/oidc/login?prompt=none", nil, nil)
 	for _, ck := range res.Cookies() {
 		if ck.Name == ssoTriedCookie {
@@ -303,14 +303,14 @@ func tamper(jwt string) string {
 }
 
 func TestBackchannelLogoutLocalOnly(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthLocal, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthLocal, nil)
 	if res := h.backchannel("anything", nil); res.StatusCode != http.StatusNotFound {
 		t.Fatalf("back-channel logout with Zitadel off = %d, want 404", res.StatusCode)
 	}
 }
 
 func TestAuthConfigSuiteApps(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthLocal, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthLocal, nil)
 	h.cfg.SuiteApps = []config.SuiteApp{{Name: "Dispatch", URL: "https://dispatch.vbcdx.com"}, {Name: "Keyhole", URL: h.ts.URL + "/"}}
 	got := h.authConfig(h.client())
 	if got.SilentSignIn {
@@ -326,7 +326,7 @@ func TestAuthConfigSuiteApps(t *testing.T) {
 // Expires, so it lasts only until the browser closes. Both sign-out paths
 // (with a session, and with none) set it that way.
 func TestSignedOutMarkerIsASessionCookie(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthBoth, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthBoth, nil)
 	check := func(name string, res *http.Response) {
 		t.Helper()
 		if res.StatusCode != http.StatusOK {

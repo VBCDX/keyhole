@@ -77,10 +77,11 @@ func (o *OIDC) VerifyLogoutToken(ctx context.Context, raw string) (LogoutToken, 
 	if c.IAT == nil {
 		return bad("no iat")
 	}
-	iat, err := c.IAT.Float64()
-	if err != nil {
-		return bad("iat is not a number")
-	}
+	// go-oidc's Verify (github.com/coreos/go-oidc/v3, pinned at v3.21.0 in
+	// go.mod) already parsed iat as a float64, so this can't fail. The
+	// tripwire: TestVerifyLogoutTokenRefusesBadClaims's "iat out of range"
+	// row (iat = 1e400) fails if a go-oidc upgrade stops refusing it there.
+	iat, _ := c.IAT.Float64()
 	if time.Unix(int64(iat), 0).After(time.Now().Add(logoutClockSkew)) {
 		return bad("iat is in the future")
 	}

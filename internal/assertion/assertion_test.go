@@ -39,7 +39,7 @@ var noRefresh Refresh
 func TestVerifiesAssertionsIssuedByVbcdxControl(t *testing.T) {
 	vec := loadVectors(t)
 	ctx := context.Background()
-	v := New("keyhole", vec.JWKS, noRefresh)
+	v := New("keyhole", vec.JWKS, noRefresh, NewMemoryReplay())
 	c, err := v.Verify(ctx, vec.Keyhole, vec.Now+1)
 	if err != nil {
 		t.Fatal(err)
@@ -59,10 +59,10 @@ func TestVerifiesAssertionsIssuedByVbcdxControl(t *testing.T) {
 	if err != nil || c.Sidecar != "" {
 		t.Fatalf("no-sidecar assertion = %+v, %v (the verifier passes it; resolve refuses it)", c, err)
 	}
-	if _, err := New("keyhole", vec.JWKS, noRefresh).Verify(ctx, vec.Keyhole, vec.Now+TTL+Skew); !errors.Is(err, ErrLifetime) {
+	if _, err := New("keyhole", vec.JWKS, noRefresh, NewMemoryReplay()).Verify(ctx, vec.Keyhole, vec.Now+TTL+Skew); !errors.Is(err, ErrLifetime) {
 		t.Fatalf("expired: %v", err)
 	}
-	if _, err := New("keyhole", vec.JWKS, noRefresh).Verify(ctx, vec.Keyhole, vec.Now+TTL+Skew-1); err != nil {
+	if _, err := New("keyhole", vec.JWKS, noRefresh, NewMemoryReplay()).Verify(ctx, vec.Keyhole, vec.Now+TTL+Skew-1); err != nil {
 		t.Fatalf("inside the skew: %v", err)
 	}
 }
@@ -126,6 +126,11 @@ func TestRefusals(t *testing.T) {
 		"four parts":         {good + ".x", ErrMalformed},
 		"bad base64 header":  {"!." + parts[1] + "." + parts[2], ErrMalformed},
 		"bad base64 sig":     {parts[0] + "." + parts[1] + ".!", ErrMalformed},
+		"bad base64 payload": {parts[0] + ".!." + parts[2], ErrMalformed},
+		"payload an array":   {parts[0] + "." + b64.EncodeToString([]byte(`[1]`)) + "." + parts[2], ErrMalformed},
+		"payload null":       {parts[0] + "." + b64.EncodeToString([]byte(`null`)) + "." + parts[2], ErrMalformed},
+		"org a string":       {with(func(h, p map[string]any) { p["org"] = "org_1" }), ErrMalformed},
+		"org role a number":  {with(func(h, p map[string]any) { p["org"] = map[string]any{"id": "org_1", "role": 5} }), ErrMalformed},
 		"alg none":           {with(func(h, p map[string]any) { h["alg"] = "none" }), ErrAlgorithm},
 		"alg case":           {with(func(h, p map[string]any) { delete(h, "alg"); h["ALG"] = "EdDSA" }), ErrAlgorithm},
 		"typ":                {with(func(h, p map[string]any) { h["typ"] = "JWT" }), ErrAlgorithm},
@@ -144,20 +149,34 @@ func TestRefusals(t *testing.T) {
 		"payload swapped":    {parts[0] + "." + strings.Split(with(func(h, p map[string]any) { p["sub"] = "usr_2" }), ".")[1] + "." + parts[2], ErrSignature},
 		"no sub":             {with(func(h, p map[string]any) { delete(p, "sub") }), ErrMalformed},
 		"empty kind":         {with(func(h, p map[string]any) { p["kind"] = "" }), ErrMalformed},
+		"kind system":        {with(func(h, p map[string]any) { p["kind"] = "system" }), ErrMalformed},
+		"kind sidecar":       {with(func(h, p map[string]any) { p["kind"] = "sidecar" }), ErrMalformed},
+		"kind upper case":    {with(func(h, p map[string]any) { p["kind"] = "User" }), ErrMalformed},
+		"kind not string":    {with(func(h, p map[string]any) { p["kind"] = 1 }), ErrMalformed},
+		"empty jti":          {with(func(h, p map[string]any) { p["jti"] = "" }), ErrMalformed},
+		"jti too long":       {with(func(h, p map[string]any) { p["jti"] = strings.Repeat("j", MaxJTI+1) }), ErrMalformed},
 		"sidecar not string": {with(func(h, p map[string]any) { p["sidecar"] = 7 }), ErrMalformed},
 		"org without id":     {with(func(h, p map[string]any) { p["org"] = map[string]any{"role": "Owner"} }), ErrMalformed},
 		"negative peer":      {with(func(h, p map[string]any) { p["local_peer"] = -1 }), ErrMalformed},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			v := New("keyhole", s.jwks(), noRefresh)
+			v := New("keyhole", s.jwks(), noRefresh, NewMemoryReplay())
 			if _, err := v.Verify(ctx, c.jws, T+1); !errors.Is(err, c.want) {
 				t.Fatalf("err = %v, want %v", err, c.want)
 			}
 		})
 	}
-	if _, err := New("keyhole", s.jwks(), noRefresh).Verify(ctx, good, T+1); err != nil {
+	if _, err := New("keyhole", s.jwks(), noRefresh, NewMemoryReplay()).Verify(ctx, good, T+1); err != nil {
 		t.Fatalf("the unmodified assertion: %v", err)
+	}
+	// A jti of exactly MaxJTI characters verifies.
+	if _, err := New("keyhole", s.jwks(), noRefresh, NewMemoryReplay()).Verify(ctx, with(func(h, p map[string]any) { p["jti"] = strings.Repeat("j", MaxJTI) }), T+1); err != nil {
+		t.Fatalf("a %d-character jti: %v", MaxJTI, err)
+	}
+	// Both kinds the control plane asserts verify.
+	if c, err := New("keyhole", s.jwks(), noRefresh, NewMemoryReplay()).Verify(ctx, with(func(h, p map[string]any) { p["kind"] = "agent" }), T+1); err != nil || c.Kind != "agent" {
+		t.Fatalf("an agent assertion: %+v, %v", c, err)
 	}
 }
 
@@ -166,7 +185,7 @@ func TestUnknownKidRefreshesOnceThenRefuses(t *testing.T) {
 	ctx := context.Background()
 	calls := 0
 	serve := old.jwks()
-	v := New("keyhole", old.jwks(), func(context.Context) ([]byte, error) { calls++; return serve, nil })
+	v := New("keyhole", old.jwks(), func(context.Context) ([]byte, error) { calls++; return serve, nil }, NewMemoryReplay())
 
 	// A kid the refreshed set doesn't have: one refresh, then refused.
 	if _, err := v.Verify(ctx, rotated.sign(rotated.header(), payload("a")), T); !errors.Is(err, ErrUnknownKey) || calls != 1 {
@@ -208,7 +227,7 @@ func TestRefreshFailuresKeepTheOldKeys(t *testing.T) {
 		"junk":  func(context.Context) ([]byte, error) { return []byte(`not json`), nil },
 	} {
 		t.Run(name, func(t *testing.T) {
-			v := New("keyhole", s.jwks(), r)
+			v := New("keyhole", s.jwks(), r, NewMemoryReplay())
 			if _, err := v.Verify(ctx, stranger.sign(stranger.header(), payload("a")), T); !errors.Is(err, ErrKeysUnavailable) {
 				t.Fatalf("err = %v, want ErrKeysUnavailable", err)
 			}
@@ -222,17 +241,147 @@ func TestRefreshFailuresKeepTheOldKeys(t *testing.T) {
 func TestSeenJTIsArePruned(t *testing.T) {
 	s := newSigner(t, "s")
 	ctx := context.Background()
-	v := New("keyhole", s.jwks(), noRefresh)
+	r := NewMemoryReplay()
+	v := New("keyhole", s.jwks(), noRefresh, r)
 	if _, err := v.Verify(ctx, s.sign(s.header(), payload("a")), T); err != nil {
 		t.Fatal(err)
 	}
-	if v.Remembered() != 1 {
-		t.Fatalf("remembered = %d", v.Remembered())
+	if r.Remembered() != 1 {
+		t.Fatalf("remembered = %d", r.Remembered())
 	}
 	if _, err := v.Verify(ctx, s.sign(s.header(), payload2("b", T+TTL+Skew)), T+TTL+Skew); err != nil {
 		t.Fatal(err)
 	}
-	if v.Remembered() != 1 {
-		t.Fatalf("an expired jti wasn't pruned: %d remembered", v.Remembered())
+	if r.Remembered() != 1 {
+		t.Fatalf("an expired jti wasn't pruned: %d remembered", r.Remembered())
 	}
+}
+
+// A clock that moves back doesn't reopen the refresh window: an unknown kid
+// verified at an earlier time than the last refresh, within MinRefresh of
+// it either way, doesn't refresh again.
+func TestRefreshWindowHoldsWhenTheClockGoesBack(t *testing.T) {
+	old, rotated := newSigner(t, "old"), newSigner(t, "new")
+	ctx := context.Background()
+	calls := 0
+	v := New("keyhole", old.jwks(), func(context.Context) ([]byte, error) { calls++; return old.jwks(), nil }, NewMemoryReplay())
+	if _, err := v.Verify(ctx, rotated.sign(rotated.header(), payload2("a", T+100)), T+100); !errors.Is(err, ErrUnknownKey) || calls != 1 {
+		t.Fatalf("first: %v after %d refreshes", err, calls)
+	}
+	back := int64(T + 100 - (MinRefresh - 1))
+	if _, err := v.Verify(ctx, rotated.sign(rotated.header(), payload2("b", back)), back); !errors.Is(err, ErrUnknownKey) || calls != 1 {
+		t.Fatalf("back in time: %v after %d refreshes", err, calls)
+	}
+	// Further back than MinRefresh, the window is over: it refreshes.
+	far := int64(T + 100 - MinRefresh)
+	if _, err := v.Verify(ctx, rotated.sign(rotated.header(), payload2("c", far)), far); !errors.Is(err, ErrUnknownKey) || calls != 2 {
+		t.Fatalf("far back: %v after %d refreshes", err, calls)
+	}
+}
+
+// spyReplay records what the verifier asks it, and answers err.
+type spyReplay struct {
+	calls      int
+	jti        string
+	until, now int64
+	err        error
+}
+
+func (s *spyReplay) Remember(_ context.Context, jti string, until, now int64) error {
+	s.calls++
+	s.jti, s.until, s.now = jti, until, now
+	return s.err
+}
+
+// Only a signed, well-formed assertion inside the floor claims its jti,
+// and it is held until it could no longer verify (exp plus the skew), so
+// junk can't fill the store, a refused assertion can't burn a jti, and a
+// replay can't slip through the skew.
+func TestOnlyAValidAssertionClaimsItsJTI(t *testing.T) {
+	s, stranger := newSigner(t, "s"), newSigner(t, "x")
+	ctx := context.Background()
+	const start = T + 30
+	for name, c := range map[string]struct {
+		jws  string
+		want error
+	}{
+		"signed by a stranger (an unknown kid)": {stranger.sign(stranger.header(), payload("junk")), ErrKeysUnavailable},
+		"signed, a bad claim":                   {s.sign(s.header(), func() map[string]any { p := payload2("bad", start); p["kind"] = "system"; return p }()), ErrMalformed},
+		"signed, issued before the start":       {s.sign(s.header(), payload2("early", start-Skew-1)), ErrIssuedBeforeStart},
+	} {
+		r := &spyReplay{}
+		v := New("keyhole", s.jwks(), noRefresh, r, IssuedNotBefore(start))
+		if _, err := v.Verify(ctx, c.jws, start+1); !errors.Is(err, c.want) || r.calls != 0 {
+			t.Errorf("%s: %v (want %v), %d replay calls (want 0)", name, err, c.want, r.calls)
+		}
+	}
+	r := &spyReplay{}
+	v := New("keyhole", s.jwks(), noRefresh, r)
+	c, err := v.Verify(ctx, s.sign(s.header(), payload("good")), T+1)
+	if err != nil || r.calls != 1 || r.jti != "good" || r.until != c.Exp+Skew || r.now != T+1 {
+		t.Fatalf("a good assertion: %v; replay got %q until %d now %d (exp %d)", err, r.jti, r.until, r.now, c.Exp)
+	}
+}
+
+// The replay store's answer decides: a replay is ErrReplayed; a store that
+// fails refuses the assertion with ErrReplayStore, never as a replay and
+// never as accepted.
+func TestTheReplayStoreDecides(t *testing.T) {
+	s := newSigner(t, "s")
+	ctx := context.Background()
+	down := errors.New("the store is down")
+	for name, c := range map[string]struct {
+		err     error
+		want    error
+		notWant error
+	}{
+		"a replay":       {err: ErrReplayed, want: ErrReplayed, notWant: ErrReplayStore},
+		"a failed store": {err: down, want: ErrReplayStore, notWant: ErrReplayed},
+	} {
+		v := New("keyhole", s.jwks(), noRefresh, &spyReplay{err: c.err})
+		_, err := v.Verify(ctx, s.sign(s.header(), payload("j-"+name)), T+1)
+		if !errors.Is(err, c.want) || errors.Is(err, c.notWant) {
+			t.Errorf("%s: %v, want %v and not %v", name, err, c.want, c.notWant)
+		}
+	}
+	v := New("keyhole", s.jwks(), noRefresh, &spyReplay{err: down})
+	if _, err := v.Verify(ctx, s.sign(s.header(), payload("j-down")), T+1); !errors.Is(err, down) {
+		t.Fatalf("the store's own error is lost: %v", err)
+	}
+}
+
+// With IssuedNotBefore, an assertion issued more than the skew before the
+// start is refused; one at the boundary or later is accepted; without it
+// nothing is refused for its age alone.
+func TestIssuedNotBeforeRefusesOlderAssertions(t *testing.T) {
+	s := newSigner(t, "s")
+	ctx := context.Background()
+	const start = T + 30
+	for name, c := range map[string]struct {
+		iat  int64
+		opts []Option
+		want error
+	}{
+		"before the start, past the skew": {iat: start - Skew - 1, opts: []Option{IssuedNotBefore(start)}, want: ErrIssuedBeforeStart},
+		"at the start minus the skew":     {iat: start - Skew, opts: []Option{IssuedNotBefore(start)}},
+		"after the start":                 {iat: start + 1, opts: []Option{IssuedNotBefore(start)}},
+		"no floor set":                    {iat: start - Skew - 1},
+	} {
+		v := New("keyhole", s.jwks(), noRefresh, NewMemoryReplay(), c.opts...)
+		_, err := v.Verify(ctx, s.sign(s.header(), payload2("j-"+name, c.iat)), c.iat+1)
+		if !errors.Is(err, c.want) {
+			t.Errorf("%s: %v, want %v", name, err, c.want)
+		}
+	}
+}
+
+// A Verifier without a Replay can't be built: there is no default to fall
+// back to.
+func TestNewNeedsAReplay(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("New accepted a nil Replay")
+		}
+	}()
+	New("keyhole", nil, noRefresh, nil)
 }

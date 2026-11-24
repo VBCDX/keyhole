@@ -11,7 +11,7 @@ import (
 	"github.com/VBCDX/keyhole/internal/store"
 )
 
-// Shared sign-in across the VBCDX suite (issue 9).
+// Shared sign-in across the VBCDX suite.
 //
 // Silent sign-in: a signed-out visitor is sent once through
 // /auth/oidc/login?prompt=none. With a Zitadel session from another suite

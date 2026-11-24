@@ -1,5 +1,5 @@
 // The mock's primitives (mocks/v1/src/components/ui.tsx), unchanged apart
-// from the error copy and dropping its demo-only loading simulation.
+// from the error copy, its demo-only loading simulation and the ones the app doesn't use.
 import { createContext, useContext, useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { Link, NavLink } from 'react-router-dom'
@@ -196,15 +196,6 @@ export function Dot({ health, size = 8, pulse }: { health: Health; size?: number
   )
 }
 
-export function StatusText({ health, children }: { health: Health; children: ReactNode }) {
-  return (
-    <span className="inline-flex items-center gap-2">
-      <Dot health={health} />
-      <span className={cx('text-sm2', health === 'healthy' && 'text-zinc-300', health === 'degraded' && 'text-amber-400', health === 'offline' && 'text-zinc-500', health === 'error' && 'text-red-400')}>{children}</span>
-    </span>
-  )
-}
-
 /** Small inline status used in tables: dot + colored word. */
 export function StatusInline({ tone, children }: { tone: 'green' | 'amber' | 'gray' | 'red'; children: ReactNode }) {
   const c = { green: ['text-green-400', 'bg-green-500'], amber: ['text-amber-400', 'bg-amber-500'], gray: ['text-zinc-400', 'bg-zinc-600'], red: ['text-red-400', 'bg-red-500'] }[tone]
@@ -284,15 +275,6 @@ export function Tabs({ tabs }: { tabs: { to: string; label: ReactNode; end?: boo
 
 export function Card({ className, children }: { className?: string; children: ReactNode }) {
   return <div className={cx('rounded-[10px] border border-edge bg-panel', className)}>{children}</div>
-}
-
-export function SectionLabel({ children, className, action }: { children: ReactNode; className?: string; action?: ReactNode }) {
-  return (
-    <div className={cx('flex items-center justify-between', className)}>
-      <div className="eyebrow">{children}</div>
-      {action}
-    </div>
-  )
 }
 
 export function Callout({ tone, children, className }: { tone: 'amber' | 'red' | 'green' | 'brass' | 'neutral'; children: ReactNode; className?: string }) {

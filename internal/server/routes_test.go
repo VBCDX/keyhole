@@ -33,8 +33,10 @@ func TestRouteSetIsPinned(t *testing.T) {
 		"POST /api/auth/login",
 		"POST /api/auth/logout",
 		"POST /auth/oidc/backchannel-logout",
-		// The forward listener's one route (resolve.go), served only on
-		// SERVICE_LISTEN_ADDR with vbcdx-control's certificate required.
+		// The forward listener's two routes (resolve.go, granted.go), served
+		// only on SERVICE_LISTEN_ADDR with vbcdx-control's certificate
+		// required: an agent's granted tools, and a resolve.
+		"POST /orgs/{orgID}/granted-tools",
 		"POST /orgs/{orgID}/resolve",
 	}
 	// Every non-test Go file in the module, not only this package, so a

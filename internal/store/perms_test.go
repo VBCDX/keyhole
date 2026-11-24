@@ -59,7 +59,7 @@ func looseStore(t *testing.T, then time.Time) (dir, db string) {
 	return dir, db
 }
 
-// AC5: a database and DATA_DIR from an older release are tightened on open,
+// A database and DATA_DIR from an older release are tightened on open,
 // each with one honest warning; a second open finds nothing to say.
 func TestOpenTightensALooseDatabaseAndWarnsOnce(t *testing.T) {
 	then := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
@@ -419,7 +419,7 @@ func TestOpenMakesANewDataDir0700WithoutAWarning(t *testing.T) {
 	}
 }
 
-// item 7: a file whose owner has no bits (0040). Root can open
+// A file whose owner has no bits (0040). Root can open
 // it, so it is fixed to 0600; any other user can't open it at all, so it is
 // refused by name with what to do, never with a bare "permission denied".
 func TestNoOwnerBitsFixedAsRootRefusedOtherwise(t *testing.T) {

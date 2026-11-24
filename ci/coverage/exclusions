@@ -1,0 +1,7 @@
+# Files the Go coverage gate does not measure. One exact module-relative
+# file path per line, a TAB, then why. No globs or directories: covercheck
+# refuses them, and an entry naming a file not in the profile (stale).
+# Every entry is reviewed; everything not listed is measured.
+internal/auth/oidctest/provider.go	test-only helper (a fake OIDC provider), imported only by _test.go files; exercised by the tests that use it
+internal/service/servicetest/servicetest.go	test-only helper (a fake control plane), imported only by _test.go files; exercised by the tests that use it
+internal/store/storetest/storetest.go	test-only helper (runs a test on each backend), imported only by _test.go files; exercised by every storetest.Run call

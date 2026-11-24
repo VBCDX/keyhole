@@ -58,10 +58,7 @@ func TestUpgradeFrom0001KeepsSignIn(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer s.Close()
-			ms, err := loadMigrations()
-			if err != nil {
-				t.Fatal(err)
-			}
+			ms := migrations
 			conn, err := s.db.Conn(ctx)
 			if err != nil {
 				t.Fatal(err)

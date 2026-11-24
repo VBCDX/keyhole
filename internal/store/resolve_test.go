@@ -14,7 +14,7 @@ import (
 	"github.com/VBCDX/keyhole/internal/store/storetest"
 )
 
-// k1Store loads the K1 fixture plus a control-plane user (usr_t1) as a
+// k1Store loads the litellm fixture plus a control-plane user (usr_t1) as a
 // member of ws_team, the way a resolve names its caller.
 func k1Store(t *testing.T, b storetest.Backend) *store.Store {
 	t.Helper()
@@ -51,7 +51,7 @@ func TestResolveSlot(t *testing.T) {
 		if got.GrantID != "gr_team_litellm" || got.WorkspaceID != "ws_team" || got.KeyID != "k_litellm_test" || got.TTL != 300 || got.ToolVersion != 1 {
 			t.Fatalf("ResolveSlot = %+v", got)
 		}
-		// The published version's definition, as the sidecar needs it (P4).
+		// The published version's definition, as the sidecar needs it.
 		tl := got.Tool
 		if tl.BaseURL != "https://litellm.example.invalid" || tl.TimeoutMs != 60000 || len(tl.Actions) != 2 ||
 			tl.Actions[0].Method != "GET" || tl.Actions[0].Path != "/v1/models" || tl.Actions[1].Path != "/v1/chat/completions" ||
@@ -310,7 +310,7 @@ func TestSetGrantEnabledIsAtomic(t *testing.T) {
 }
 
 // A grant pinned to an older version gets that version's definition, and
-// two grants at different versions are ambiguous (P4a).
+// two grants at different versions are ambiguous.
 func TestResolveSlotUsesTheGrantedVersion(t *testing.T) {
 	storetest.Run(t, func(t *testing.T, b storetest.Backend) {
 		ctx := context.Background()
@@ -322,7 +322,10 @@ func TestResolveSlotUsesTheGrantedVersion(t *testing.T) {
 		if _, err := st.LoadFixture(ctx, store.Fixture{Tables: []store.FixtureTable{{Table: "tool_versions", Rows: []map[string]any{{
 			"id": "t_litellm@2", "org_id": "org_team", "tool_id": "t_litellm", "version": json.Number("2"),
 			"snapshot": map[string]any{"internalName": "litellm", "displayName": "LiteLLM", "description": "v2",
-				"baseUrl": "https://v2.example", "actions": []any{}, "slots": []any{}, "perMinute": json.Number("30"), "timeoutMs": json.Number("60000")},
+				"baseUrl":   "https://v2.example",
+				"actions":   []any{map[string]any{"id": "a_chat", "method": "POST", "path": "/v1/chat/completions", "summary": "chat", "inputs": []any{}}},
+				"slots":     []any{map[string]any{"id": "s_litellm", "name": "litellm_key", "location": "header", "field": "Authorization", "scheme": "Bearer"}},
+				"perMinute": json.Number("30"), "timeoutMs": json.Number("60000")},
 			"published_at": "@now", "published_by_kind": "system", "published_by_id": "t",
 		}}}}}, time.Now()); err != nil {
 			t.Fatal(err)
@@ -365,7 +368,7 @@ func TestResolveSlotUsesTheGrantedVersion(t *testing.T) {
 	})
 }
 
-// keyhole members add|remove (the master's G4 card): who a workspace's
+// keyhole members add|remove: who a workspace's
 // grants cover; idempotent, audited on a change, workspace-scoped.
 func TestWorkspaceMembers(t *testing.T) {
 	storetest.Run(t, func(t *testing.T, b storetest.Backend) {
@@ -475,7 +478,7 @@ func TestWorkspaceMembers(t *testing.T) {
 	})
 }
 
-// round 1: the id bounds and charset on both add and
+// The id bounds and charset on both add and
 // remove, the audit row's content, and that remove leaves a
 // workspace_admin row alone.
 func TestWorkspaceMemberIDsAuditAndRole(t *testing.T) {
@@ -586,5 +589,77 @@ func TestWorkspaceMemberIDsAuditAndRole(t *testing.T) {
 		if n := count(`SELECT COUNT(*) FROM workspace_memberships WHERE id = 'wm_boss' AND role = 'workspace_admin'`); n != 1 || count(audit) != beforeAudit {
 			t.Fatalf("the workspace_admin row: %d, audit %d → %d", n, beforeAudit, count(audit))
 		}
+	})
+}
+
+// The grant queries themselves keep a retired agent, an agent with no
+// agents row, an agent whose row is another org's and an agent whose
+// Keyhole profile is revoked or suspended out, so an agent
+// retired after the handler's AgentActive check still gets nothing; a
+// user with the same id is not affected. AgentActive agrees, and fails
+// on a failed query.
+func TestGrantQueriesNeedALiveAgent(t *testing.T) {
+	storetest.Run(t, func(t *testing.T, b storetest.Backend) {
+		ctx := context.Background()
+		st := k1Store(t, b)
+		db := store.DBOf(st)
+		exec := func(q string) {
+			t.Helper()
+			if _, err := db.Exec(q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check := func(name, id string, want bool) {
+			t.Helper()
+			_, err := st.ResolveSlot(ctx, "org_team", "agent", id, "t_litellm", "litellm_key")
+			grants, lerr := st.ListGrantedTools(ctx, "org_team", "agent", id)
+			live, aerr := st.AgentActive(ctx, "org_team", id)
+			if lerr != nil || aerr != nil {
+				t.Fatalf("%s: %v, %v", name, lerr, aerr)
+			}
+			if want && (err != nil || len(grants) != 1 || !live) || !want && (!errors.Is(err, store.ErrNotFound) || len(grants) != 0 || live) {
+				t.Fatalf("%s: resolve %v, %d grants, active %v; want live %v", name, err, len(grants), live, want)
+			}
+		}
+		check("the fixture's agent", "ag_team_790", true)
+		// Keyhole's profile: active is live, revoked and suspended are not.
+		for _, c := range []struct {
+			status string
+			live   bool
+		}{{"active", true}, {"revoked", false}, {"suspended", false}} {
+			exec(`INSERT INTO agent_profiles (agent_id, org_id, status, token_alg, token_hash, token_prefix, token_last4, token_issued_at, created_at, updated_at)
+				VALUES ('ag_team_790', 'org_team', '` + c.status + `', 'sha256', 'h', 'kh_live_', 'abcd', 0, 0, 0)`)
+			check("a profile "+c.status, "ag_team_790", c.live)
+			exec(`DELETE FROM agent_profiles WHERE agent_id = 'ag_team_790'`)
+		}
+		// Another agent's revoked profile is that agent's alone.
+		exec(`INSERT INTO agents (id, org_id, label, label_lower, created_at, created_by_kind, created_by_id, updated_at)
+			VALUES ('ag_revoked', 'org_team', 'revoked', 'revoked', 0, 'system', 't', 0)`)
+		exec(`INSERT INTO agent_profiles (agent_id, org_id, status, token_alg, token_hash, token_prefix, token_last4, token_issued_at, created_at, updated_at)
+			VALUES ('ag_revoked', 'org_team', 'revoked', 'sha256', 'h', 'kh_live_', 'abcd', 0, 0, 0)`)
+		check("beside another agent's revoked profile", "ag_team_790", true)
+		exec(`INSERT INTO workspace_memberships (id, org_id, workspace_id, member_kind, member_id, role, added_at, added_by_kind, added_by_id, updated_at, rev)
+			VALUES ('wm_ghost', 'org_team', 'ws_team', 'agent', 'ag_ghost', 'member', 1, 'system', 't', 1, 0)`)
+		check("an agent with no row", "ag_ghost", false)
+		exec(`INSERT INTO orgs (id, name, status, created_at, created_by_kind, created_by_id, updated_at)
+			SELECT 'org_other', 'Other', status, created_at, created_by_kind, created_by_id, updated_at FROM orgs WHERE id = 'org_team'`)
+		exec(`INSERT INTO agents (id, org_id, label, label_lower, created_at, created_by_kind, created_by_id, updated_at)
+			VALUES ('ag_ghost', 'org_other', 'g', 'g', 0, 'system', 't', 0)`)
+		check("another org's row", "ag_ghost", false)
+		exec(`INSERT INTO agents (id, org_id, label, label_lower, created_at, created_by_kind, created_by_id, updated_at, retired_at)
+			VALUES ('usr_t1', 'org_team', 'same id', 'same id', 0, 'system', 't', 0, 1)`)
+		exec(`UPDATE agents SET retired_at = 1 WHERE id = 'ag_team_790'`)
+		check("a retired agent", "ag_team_790", false)
+		if _, err := st.ResolveSlot(ctx, "org_team", "user", "usr_t1", "t_litellm", "litellm_key"); err != nil {
+			t.Fatalf("a user beside a retired agent of its id: %v", err)
+		}
+		if g, err := st.ListGrantedTools(ctx, "org_team", "user", "usr_t1"); err != nil || len(g) != 1 {
+			t.Fatalf("the user's grants beside a retired agent of its id: %d, %v", len(g), err)
+		}
+		exec(`ALTER TABLE agents RENAME TO agents_gone`)
+		if live, err := st.AgentActive(ctx, "org_team", "ag_team_790"); err == nil || live {
+			t.Fatalf("AgentActive with no agents table: %v, %v", live, err)
+		}
+		exec(`ALTER TABLE agents_gone RENAME TO agents`)
 	})
 }

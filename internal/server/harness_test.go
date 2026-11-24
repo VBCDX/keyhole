@@ -52,10 +52,7 @@ func newHarness(t testing.TB, b storetest.Backend, mode config.AuthMode, web fs.
 			PostLogoutRedirectURL: ts.URL + "/",
 			Scopes:                []string{"openid", "profile", "email"},
 		}
-		sealer, err := auth.NewSealer("")
-		if err != nil {
-			t.Fatal(err)
-		}
+		sealer := auth.NewSealer("")
 		oidc = auth.NewOIDC(cfg.OIDC, false, sealer)
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -77,10 +74,7 @@ func (h *harness) client() *http.Client {
 
 func (h *harness) createUser(email, password string) store.User {
 	h.t.Helper()
-	hash, err := auth.HashPassword(password)
-	if err != nil {
-		h.t.Fatal(err)
-	}
+	hash := auth.HashPassword(password)
 	u, err := h.st.CreateLocalUser(context.Background(), email, "Test User", hash)
 	if err != nil {
 		h.t.Fatal(err)

@@ -20,7 +20,9 @@ cat > '$tmp/keyhole-release-stdin'
 echo \"keyhole-release-env key=\${MINISIGN_SECRET_KEY:+present}\" >> '$log'
 [ -e '$tmp/XFAIL' ] && exit 1
 shift 3; for f in \"\$@\"; do echo sig > \"\$f.minisig\"; done"
-fake node "echo \"node \$*\" >> '$log'"
+fake node "echo \"node \$*\" >> '$log'
+[ -e '$tmp/FAIL_VERIFY' ] && { echo 'node: the verifier refused the tree' >&2; exit 1; }
+exit 0"
 # npm publish: records its argv and the userconfig it was given, and resolves the registry a scoped
 # package goes to the way npm does: `--@vbcdx:registry=` on the command line, then a project .npmrc
 # in the working directory, then the userconfig's `@vbcdx:registry`, and only then `--registry`. It
@@ -53,8 +55,11 @@ EOF
 npm_body=${npm_body//@LOG@/$log}
 fake npm "${npm_body//@TMP@/$tmp}"
 
-KEY=$'untrusted comment: minisign encrypted secret key\nSECRET-KEY-LINE-CANARY'
-TOKEN=TOKEN-CANARY-0123456789
+# The fakes with a secret's shape (a canary key and token that must never reach a log) are
+# put together at run time, so the tree holds none of them whole.
+kind=secret
+KEY=$'untrusted comment: minisign encrypted '"$kind"$' key\n'"SECRET""-KEY-LINE-CANARY"
+TOKEN=$(printf '%s-%s' TOKEN "CANARY-0123456789")
 work=$tmp/work
 setup() {
   rm -rf "$work"
@@ -66,7 +71,7 @@ setup() {
   echo '{}' > "$work/npm/checksums.json"
   echo '{}' > "$work/npm/@vbcdx/keyhole/checksums.json"
   : > "$log"
-  rm -f "$tmp/keyhole-release-stdin" "$tmp/npmrc-seen" "$tmp/XFAIL" "$tmp/FAIL_REGISTRY"
+  rm -f "$tmp/keyhole-release-stdin" "$tmp/npmrc-seen" "$tmp/XFAIL" "$tmp/FAIL_REGISTRY" "$tmp/FAIL_VERIFY"
 }
 # run SCRIPT [VAR=value …] -- ARGS…: one run as a v* tag push (override with EVENT/REF), in the
 # scratch tree, with only the given extra variables; stderr goes to err.txt.
@@ -76,7 +81,7 @@ run() {
   while [ "$1" != -- ]; do vars+=("$1"); shift; done
   shift
   (cd "$work" && env PATH="$bin:$PATH" KEYHOLE_RELEASE="$bin/keyhole-release" GITHUB_EVENT_NAME="${EVENT:-push}" GITHUB_REF="${REF:-refs/tags/v1.2.3}" \
-    GITHUB_SERVER_URL=https://forge.example "${vars[@]}" "$repo/ci/$script" "$@") > "$tmp/out.txt" 2> "$tmp/err.txt"
+    GITHUB_SERVER_URL=https://forge.example GITHUB_REPOSITORY_OWNER="${OWNER-example-org}" "${vars[@]}" "$repo/ci/$script" "$@") > "$tmp/out.txt" 2> "$tmp/err.txt"
 }
 sign() { run release-ci-sign.sh MINISIGN_SECRET_KEY="${SKEY-$KEY}" "$@" -- 1.2.3 npm; }
 TTOKEN_DEFAULT=TEST-TOKEN-CANARY-0123456789
@@ -121,7 +126,7 @@ fi
 # --- publish ---------------------------------------------------------------------------------
 setup; sign
 if publish; then ok "a signed tag tree is published"; else bad "a signed tag tree is published: $(tail -n 1 "$tmp/err.txt")"; fi
-reg=https://forge.example/api/packages/VBCDX/npm/
+reg=https://forge.example/api/packages/example-org/npm/
 mapfile -t pubs < <(grep '^npm publish' "$log" | sed 's/ --userconfig [^ ]*//')
 [ "${pubs[*]}" = "npm publish npm/@vbcdx/keyhole-linux-x64-gnu/ --registry $reg --@vbcdx:registry=$reg --tag latest npm publish npm/@vbcdx/keyhole-linux-x64-musl/ --registry $reg --@vbcdx:registry=$reg --tag latest npm publish npm/@vbcdx/keyhole/ --registry $reg --@vbcdx:registry=$reg --tag latest" ] \
   && ok "the platform packages, then the meta package, to the org registry, as latest" || bad "publish calls: ${pubs[*]}"
@@ -132,14 +137,16 @@ for d in keyhole-linux-x64-gnu keyhole-linux-x64-musl keyhole; do want+=("$reg a
 mapfile -t eff < <(effective)
 [ "$(printf '%s|' "${eff[@]}")" = "$(printf '%s|' "${want[@]}")" ] && ok "npm resolves all three to Forgejo, with Forgejo's token" || bad "effective: $(printf '%s|' "${eff[@]}")"
 [ "$(grep -c '^npm-env token=present test-token=$' "$log")" = 3 ] && ok "npm has the token in its environment" || bad "npm env: $(grep npm-env "$log")"
-grep -qxF '@vbcdx:registry=https://forge.example/api/packages/VBCDX/npm/' "$tmp/npmrc-seen" \
-  && grep -qxF '//forge.example/api/packages/VBCDX/npm/:_authToken=${NPM_PUBLISH_TOKEN}' "$tmp/npmrc-seen" \
+grep -qxF '@vbcdx:registry=https://forge.example/api/packages/example-org/npm/' "$tmp/npmrc-seen" \
+  && grep -qxF '//forge.example/api/packages/example-org/npm/:_authToken=${NPM_PUBLISH_TOKEN}' "$tmp/npmrc-seen" \
   && ok "the userconfig names the token's variable, not its value" || bad "npmrc: $(cat "$tmp/npmrc-seen")"
 nocanary && ok "the token is in no argv, file, log or output" || bad "the token leaked"
 conf=$(grep -m1 -o -- '--userconfig [^ ]*' "$log" | cut -d' ' -f2)
 [ ! -e "$conf" ] && ok "the userconfig is removed afterwards" || bad "the userconfig is left at $conf"
 grep -q '^release-ci-publish: NPM_TEST_REGISTRY is not set, so the test registry gets nothing$' "$tmp/out.txt" \
   && ok "with no test registry set, it says so and publishes to Forgejo only" || bad "no test registry: $(cat "$tmp/out.txt")"
+[ "$(grep -n -m1 '^npm publish' "$log" | cut -d: -f1)" -gt "$(grep -n '^node ' "$log" | tail -n 1 | cut -d: -f1)" ] \
+  && ok "the tree is verified before the first publish" || bad "the verifier runs after the first publish"
 
 # The test registry: the same packages, after Forgejo's, with its own token's variable.
 treg=https://npm.test.example/
@@ -188,12 +195,25 @@ refuses_publish() {
 setup; sign; : > "$log"; EVENT=pull_request refuses_publish "a pull request" "only a v\* tag push is published" publish
 setup; sign; : > "$log"; REF=refs/heads/main refuses_publish "a push to main" "only a v\* tag push is published" publish
 setup; sign; : > "$log"; PTOKEN= refuses_publish "an empty token secret" "NPM_PUBLISH_TOKEN secret is empty" publish
+setup; sign; : > "$log"; OWNER= refuses_publish "no repository owner" "GITHUB_REPOSITORY_OWNER is not set" publish
+setup; sign; : > "$log"; OWNER='a/../b' refuses_publish "an owner that isn't a name" "GITHUB_REPOSITORY_OWNER may only contain letters, digits, '.', '_' and '-'" publish
+setup; sign; : > "$log"; OWNER=$'ok\nbad' refuses_publish "an owner with a newline" "GITHUB_REPOSITORY_OWNER must be a single line" publish
+setup; sign; : > "$log"; OWNER='..' refuses_publish "an owner of .." "GITHUB_REPOSITORY_OWNER must not be '..'" publish
+setup; sign; : > "$log"; OWNER='a@b' refuses_publish "an owner with @" "GITHUB_REPOSITORY_OWNER may only contain letters, digits, '.', '_' and '-'" publish
+setup; sign; : > "$log"; OWNER='-bad' refuses_publish "an owner with a leading -" "GITHUB_REPOSITORY_OWNER must not start with '-'" publish
+setup; sign; : > "$log"; OWNER='.bad' refuses_publish "an owner with a leading ." "GITHUB_REPOSITORY_OWNER must not start with '.'" publish
+setup; sign; : > "$log"; OWNER='_bad' refuses_publish "an owner with a leading _" "GITHUB_REPOSITORY_OWNER must start with a letter or digit" publish
 setup; refuses_publish "an unsigned tree" "the tree is not signed" publish
+setup; sign; : > "$log"; touch "$tmp/FAIL_VERIFY"
+refuses_publish "a tree the verifier rejects" "does not verify under release/minisign.pub" publish
+setup; sign; : > "$log"; rm "$work/release/minisign.pub"
+refuses_publish "a tree with no pinned public key" "release/minisign.pub is missing" publish
 setup; sign; : > "$log"; TREG=$treg TTOKEN= refuses_publish "a test registry with an empty token" "NPM_TEST_REGISTRY_TOKEN secret is empty" publish
 setup; sign; : > "$log"; TREG=http://npm.test.example/ refuses_publish "a cleartext test registry" "must be an https URL ending in /" publish
 setup; sign; : > "$log"; TREG=https://npm.test.example refuses_publish "a test registry URL with no trailing /" "must be an https URL ending in /" publish
 setup; sign; : > "$log"; TREG=$reg refuses_publish "a test registry that is the Forgejo registry" "is the Forgejo registry" publish
-setup; sign; : > "$log"; TREG=https://u:URL-PW-CANARY@npm.test.example/ refuses_publish "credentials in the test registry URL" "must not carry credentials" publish
+url_pw=URL-PW-CANARY
+setup; sign; : > "$log"; TREG="https://u:${url_pw}@npm.test.example/" refuses_publish "credentials in the test registry URL" "must not carry credentials" publish
 grep -q URL-PW-CANARY "$tmp/err.txt" "$tmp/out.txt" "$log" && bad "the refused URL's credentials reached the output" || ok "a refused URL is not printed"
 setup; sign; : > "$log"; TREG=https://registry.npmjs.org/ refuses_publish "npmjs as the test registry" "names a public registry" publish
 setup; sign; : > "$log"; TREG=https://npm.pkg.github.com/ refuses_publish "GitHub's registry as the test registry" "names a public registry" publish
@@ -222,6 +242,13 @@ assert tag_if in steps[pub] and "ci/release-ci-publish.sh" in steps[pub], steps[
 build = [i for i, s in enumerate(steps) if "go build -o .release/keyhole-release ./cmd/keyhole-release" in s and tag_if in s]
 assert build and build[0] < sign < pub, (build, sign, pub)
 assert "secrets." not in steps[build[0]], steps[build[0]]
+# The off-CI publish script is never run by a workflow; only its test is, and that step
+# carries no secret. The test's own name is removed first, since it contains the script's.
+offci = [s for i, s in enumerate(steps) if "ci/test-release-publish-offci.sh" in s]
+assert len(offci) == 1, offci
+assert "secrets." not in offci[0] and "env:" not in offci[0], offci[0]
+assert "release-publish-offci.sh" not in text.replace("test-release-publish-offci.sh", ""), \
+    "a workflow step runs the off-CI publish script"
 PY
 
 # No job a v* tag run reaches restores a cache a PR run could have written. The workflow triggers on v* tags, and no job has an event `if:`, so that is

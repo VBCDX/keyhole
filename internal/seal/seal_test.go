@@ -197,3 +197,51 @@ func TestToolDigestIsUnambiguous(t *testing.T) {
 func withVersion(d ToolDef, v int) ToolDef { d.Version = v; return d }
 
 func withBaseURL(d ToolDef, u string) ToolDef { d.BaseURL = u; return d }
+
+// Open refuses an ephemeral key that isn't an X25519 public key, and a
+// low-order point (which gives an all-zero shared secret), as ErrOpen.
+func TestOpenRefusesABadEphemeralKey(t *testing.T) {
+	sk, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aad := []byte("aad")
+	s, err := To(b64.EncodeToString(sk.PublicKey().Bytes()), aad, []byte("v"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, epk := range map[string][]byte{
+		"31 bytes":          make([]byte, 31),
+		"33 bytes":          make([]byte, 33),
+		"a low-order point": make([]byte, 32),
+	} {
+		bad := s
+		bad.EPK = b64.EncodeToString(epk)
+		if _, err := Open(sk, bad, aad); err != ErrOpen {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// The untouched sealed value still opens: the refusals were the key's.
+	if got, err := Open(sk, s, aad); err != nil || string(got) != "v" {
+		t.Fatalf("%q, %v", got, err)
+	}
+}
+
+// A nonce that isn't 12 bytes is refused as ErrOpen.
+func TestOpenRefusesAWrongLengthNonce(t *testing.T) {
+	sk, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := To(b64.EncodeToString(sk.PublicKey().Bytes()), nil, []byte("v"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{0, 11, 13} {
+		bad := s
+		bad.Nonce = b64.EncodeToString(make([]byte, n))
+		if _, err := Open(sk, bad, nil); err != ErrOpen {
+			t.Errorf("a %d-byte nonce: %v", n, err)
+		}
+	}
+}

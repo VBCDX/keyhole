@@ -7,6 +7,10 @@
 // service; a lifetime of at most 60 s, checked with 5 s of skew; the
 // signature against the published keys (an unknown kid refreshes them at
 // most once every 30 s, then refuses); and a jti refused if seen again.
+// Keyhole adds two checks of its own: a jti is remembered in a [Replay]
+// the caller chooses (a server passes a durable, shared one, so a restart
+// or a second instance still refuses a replay), and with [IssuedNotBefore]
+// an assertion issued before the process started is refused.
 // testdata/vbcdx-control-vectors.json holds assertions the Rust KeySet
 // issued, so the two can't drift apart unnoticed.
 package assertion
@@ -28,6 +32,9 @@ const (
 	TTL        = 60
 	Skew       = 5
 	MinRefresh = 30
+	// MaxJTI is the longest jti taken (the control plane's are far
+	// shorter), so a remembered jti stays a small row.
+	MaxJTI = 128
 )
 
 // Why an assertion was refused. Every one is a 401 to the caller; the
@@ -41,7 +48,68 @@ var (
 	ErrKeysUnavailable = errors.New("assertion: the control plane's keys could not be fetched")
 	ErrSignature       = errors.New("assertion: bad signature")
 	ErrReplayed        = errors.New("assertion: replayed jti")
+	// ErrReplayStore: the replay check couldn't be made (its store failed),
+	// so the assertion is refused rather than accepted unchecked.
+	ErrReplayStore = errors.New("assertion: the replay check failed")
+	// ErrIssuedBeforeStart: issued before this process started (see
+	// IssuedNotBefore).
+	ErrIssuedBeforeStart = errors.New("assertion: issued before this service started")
 )
+
+// Replay remembers the jti of each accepted assertion until until (Unix
+// seconds) and refuses one it already holds with ErrReplayed. now is the
+// verifier's clock, for an implementation that prunes. Any other error
+// refuses the assertion too (ErrReplayStore).
+type Replay interface {
+	Remember(ctx context.Context, jti string, until, now int64) error
+}
+
+// MemoryReplay holds jtis in this process only, so a restart forgets them
+// and a second process doesn't see them. It is for tests and single-process
+// tools; a service that can restart or run twice passes a durable Replay.
+type MemoryReplay struct {
+	mu       sync.Mutex
+	seen     map[string]int64
+	prunedAt int64
+}
+
+// NewMemoryReplay returns an empty in-process Replay.
+func NewMemoryReplay() *MemoryReplay { return &MemoryReplay{seen: map[string]int64{}} }
+
+// Remember implements Replay; it prunes the jtis whose until has passed.
+func (m *MemoryReplay) Remember(_ context.Context, jti string, until, now int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if now != m.prunedAt {
+		for j, u := range m.seen {
+			if u <= now {
+				delete(m.seen, j)
+			}
+		}
+		m.prunedAt = now
+	}
+	if _, ok := m.seen[jti]; ok {
+		return ErrReplayed
+	}
+	m.seen[jti] = until
+	return nil
+}
+
+// Remembered is how many jtis are held (for metrics and tests).
+func (m *MemoryReplay) Remembered() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.seen)
+}
+
+// Option configures a Verifier.
+type Option func(*Verifier)
+
+// IssuedNotBefore refuses an assertion whose iat is earlier than start
+// (Unix seconds) minus the skew: one minted before this process started
+// can't be replayed against it, even by a Replay that lost its memory.
+// Pass the process's start time.
+func IssuedNotBefore(start int64) Option { return func(v *Verifier) { v.notBefore = start } }
 
 // Claims are what vbcdx-control asserts about the caller.
 type Claims struct {
@@ -71,12 +139,13 @@ type Verifier struct {
 	aud     string
 	refresh Refresh
 
+	replay    Replay
+	notBefore int64
+
 	mu          sync.Mutex
 	current     map[string]ed25519.PublicKey
 	retired     map[string]retiredKey
 	lastRefresh *int64
-	seen        map[string]int64
-	prunedAt    int64
 }
 
 type retiredKey struct {
@@ -113,11 +182,18 @@ func ParseJWKS(raw []byte) map[string]ed25519.PublicKey {
 	return out
 }
 
-// New returns a verifier for aud that starts from jwks and calls refresh
-// on an unknown kid.
-func New(aud string, jwks []byte, refresh Refresh) *Verifier {
-	return &Verifier{aud: aud, refresh: refresh, current: ParseJWKS(jwks),
-		retired: map[string]retiredKey{}, seen: map[string]int64{}}
+// New returns a verifier for aud that starts from jwks, calls refresh on
+// an unknown kid and remembers jtis in replay. replay is required: there is
+// no default, so a service can't fall back to a cache a restart forgets.
+func New(aud string, jwks []byte, refresh Refresh, replay Replay, opts ...Option) *Verifier {
+	if replay == nil {
+		panic("assertion: New needs a Replay")
+	}
+	v := &Verifier{aud: aud, refresh: refresh, replay: replay, current: ParseJWKS(jwks), retired: map[string]retiredKey{}}
+	for _, o := range opts {
+		o(v)
+	}
+	return v
 }
 
 // Verify checks jws at Unix time now and returns its claims.
@@ -161,7 +237,7 @@ func (v *Verifier) Verify(ctx context.Context, jws string, now int64) (Claims, e
 		return Claims{}, ErrLifetime
 	}
 	jti := str(p, "jti")
-	if jti == nil {
+	if jti == nil || *jti == "" || len(*jti) > MaxJTI {
 		return Claims{}, ErrMalformed
 	}
 	pk, err := v.keyFor(ctx, *kid, now)
@@ -176,20 +252,17 @@ func (v *Verifier) Verify(ctx context.Context, jws string, now int64) (Claims, e
 		return Claims{}, ErrMalformed
 	}
 	c.JTI, c.Exp = *jti, *exp
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if now != v.prunedAt {
-		for j, exp := range v.seen {
-			if exp+Skew <= now {
-				delete(v.seen, j)
-			}
-		}
-		v.prunedAt = now
+	if v.notBefore != 0 && *iat < v.notBefore-Skew {
+		return Claims{}, ErrIssuedBeforeStart
 	}
-	if _, ok := v.seen[c.JTI]; ok {
+	// Only a signed, well-formed assertion claims its jti, so junk can't
+	// fill the store. It is held until it could no longer verify.
+	switch err := v.replay.Remember(ctx, c.JTI, c.Exp+Skew, now); {
+	case errors.Is(err, ErrReplayed):
 		return Claims{}, ErrReplayed
+	case err != nil:
+		return Claims{}, errors.Join(ErrReplayStore, err)
 	}
-	v.seen[c.JTI] = c.Exp
 	return c, nil
 }
 
@@ -249,13 +322,6 @@ func (v *Verifier) keyFor(ctx context.Context, kid string, now int64) (ed25519.P
 	return nil, ErrUnknownKey
 }
 
-// Remembered is how many jtis are held (for metrics and tests).
-func (v *Verifier) Remembered() int {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return len(v.seen)
-}
-
 // object decodes one base64url JSON object. Its keys are matched exactly,
 // as serde_json does on the Rust side (encoding/json alone would match
 // "ISS" to iss).
@@ -289,9 +355,11 @@ func i64(m map[string]json.RawMessage, k string) *int64 {
 
 // claimsOf reads the claims by exact key: sub and kind are required
 // strings, the rest optional, as the Rust Claims struct declares them.
+// kind is "user" or "agent", the only callers the control plane asserts;
+// any other value makes the assertion malformed.
 func claimsOf(m map[string]json.RawMessage) (Claims, bool) {
 	sub, kind := str(m, "sub"), str(m, "kind")
-	if sub == nil || kind == nil || *sub == "" || *kind == "" {
+	if sub == nil || kind == nil || *sub == "" || (*kind != "user" && *kind != "agent") {
 		return Claims{}, false
 	}
 	c := Claims{Sub: *sub, Kind: *kind}

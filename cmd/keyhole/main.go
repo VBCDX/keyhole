@@ -6,12 +6,24 @@
 //	keyhole seed                        load the demo data (idempotent)
 //	keyhole load --file F               load tool/grant rows from a fixture
 //	keyhole kek generate --out F        write a new key-encryption key file
+//	keyhole orgs create --org O --name N
+//	keyhole workspaces create --org O --ws W --name N
+//	keyhole keys create --org O --key K --name N
+//	                                    the rows a key, tool and grant belong to (audited)
 //	keyhole keys put --org O --key K --kek-file F
 //	                                    store a Local key's value from stdin
+//	keyhole tools create|publish --org O --tool T --file SPEC|-
+//	                                    create a tool or publish its next version (audited)
+//	keyhole grants create --org O --ws W --tool T --grant G --slot NAME=KEY
+//	                                    grant a tool to a workspace, disabled (audited)
 //	keyhole grants disable|enable --org O --grant G
 //	                                    switch a grant off or on (audited)
+//	keyhole grants list --org O [--ws W]
+//	                                    each grant's tool, state and slot keys (read-only)
 //	keyhole members add|remove --org O --ws W --sub ID [--kind user|agent]
 //	                                    who a workspace's grants cover (audited)
+//	keyhole members list --org O --ws W
+//	                                    a workspace's members, ids only (read-only)
 //	keyhole tools private-allow --org O --tool T (--cidr C ... | --none)
 //	                                    the private addresses a tool may reach (audited)
 //	keyhole service csr --key-out K --csr-out C
@@ -60,16 +72,52 @@ commands:
   load --file FIXTURE.json               load non-secret rows (workspaces, agents,
                                          stores, keys, tools, grants); idempotent
   kek generate --out FILE                write a new key-encryption key (0600)
+  orgs create --org ORG --name NAME
+                                         add the control plane's organization (its
+                                         org_… id) to Keyhole (audited)
+  workspaces create --org ORG --ws WS --name NAME
+                                         add a workspace to an organization (audited)
+  keys create --org ORG --key KEY --name NAME [--notes TEXT]
+                                         add a Local key with no value yet (the org's
+                                         Local store is made on first use); its value
+                                         goes in with keys put (audited)
   keys put --org ORG --key KEY --kek-file FILE
                                          store the next version of a Local key's
                                          value, read from standard input
+  keys verify --org ORG --kek-file FILE [--key KEY]
+                                         open each current Local value in memory with
+                                         this KEK and report ok or the ids that don't
+                                         open; never prints a value or its length
+  grants create --org ORG --ws WS --tool TOOL --grant GRANT --slot NAME=KEY [--slot …]
+                                         grant a published tool to a workspace, each
+                                         slot filled by an active key of the org; it
+                                         starts disabled (audited)
   grants disable|enable --org ORG --grant GRANT
                                          switch a grant off or on (audited)
+  grants list --org ORG [--ws WS]
+                                         each grant's id, workspace, tool, enabled or
+                                         disabled, pinned version and slot keys (ids,
+                                         never a value); opens the store read-only
   members add|remove --org ORG --ws WS --sub ID [--kind user|agent]
                                          who a workspace's grants cover (audited): an
                                          added member gets all its enabled grants; a
                                          removal stops at the next resolve (a held value
                                          lives at most its ttl); plain members only
+  members list --org ORG --ws WS
+                                         a workspace's members, "<kind> <id> <role>"
+                                         per line (ids only); opens the store read-only
+  tools create --org ORG --tool TOOL --file SPEC.json|-
+                                         create a tool, published as version 1, from a
+                                         JSON spec (internalName, displayName,
+                                         description, baseUrl, actions, slots,
+                                         perMinute, timeoutMs), checked as a sidecar
+                                         would; never privateAllow (audited)
+  tools publish --org ORG --tool TOOL --file SPEC.json|-
+                                         publish the tool's next version from a spec;
+                                         on the same host it keeps its privateAllow;
+                                         on another it drops it, and needs
+                                         --move-grants if enabled grants follow
+                                         (audited)
   tools private-allow --org ORG --tool TOOL (--cidr IP|CIDR ... | --none)
                                          the private addresses (loopback, RFC 1918,
                                          ULA, CGNAT) a sidecar may let this tool reach;
@@ -101,6 +149,13 @@ const exitCodesHelp = `exit codes:
 // go build -ldflags "-X main.version=<version>". A build without it says so.
 var version = "0.0.0-dev"
 
+// exit and listen are os.Exit and net.Listen; the tests replace them, to
+// run main itself and to reach a server whose listener fails.
+var (
+	exit   = os.Exit
+	listen = net.Listen
+)
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -111,7 +166,7 @@ func main() {
 
 	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout, serve); err != nil {
 		fmt.Fprintln(os.Stderr, "keyhole:", err)
-		os.Exit(exitCode(err))
+		exit(exitCode(err))
 	}
 }
 
@@ -143,7 +198,11 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer, 
 	}
 	// <command> --help prints that command's usage and runs nothing: no
 	// check, no dial (healthcheck), no store.
-	if text, ok := commandHelp(cmd); ok && cmd != "help" && cmd != "version" {
+	sub := ""
+	if len(args) > 0 && !isHelp(args[0]) {
+		sub = args[0]
+	}
+	if text, ok := commandHelp(cmd, sub); ok && cmd != "help" && cmd != "version" {
 		for _, a := range args {
 			if isHelp(a) {
 				_, err := io.WriteString(stdout, text)
@@ -189,8 +248,12 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer, 
 		return grantsCmd(ctx, args, stdout)
 	case "members":
 		return membersCmd(ctx, args, stdout)
+	case "orgs":
+		return orgsCmd(ctx, args, stdout)
+	case "workspaces":
+		return workspacesCmd(ctx, args, stdout)
 	case "tools":
-		return toolsCmd(ctx, args, stdout)
+		return toolsCmd(ctx, args, stdin, stdout)
 	case "healthcheck":
 		return healthcheck(ctx)
 	case "version", "--version":
@@ -202,9 +265,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer, 
 			name = ""
 		}
 		if name == "" {
-			return usageErr("unknown command (want serve, check, user, seed, load, kek, keys, service, grants, members, tools, healthcheck, version or help)")
+			return usageErr("unknown command (want serve, check, user, seed, load, kek, orgs, workspaces, keys, service, grants, members, tools, healthcheck, version or help)")
 		}
-		return usageErr("unknown command %q (want serve, check, user, seed, load, kek, keys, service, grants, members, tools, healthcheck, version or help)", name)
+		return usageErr("unknown command %q (want serve, check, user, seed, load, kek, orgs, workspaces, keys, service, grants, members, tools, healthcheck, version or help)", name)
 	}
 }
 
@@ -252,18 +315,14 @@ func serve(ctx context.Context) error {
 		if cfg.SessionSecret == "" {
 			log.Warn("SESSION_SECRET is not set: a Zitadel sign-in in progress fails if Keyhole restarts or another instance takes the callback")
 		}
-		sealer, err := auth.NewSealer(cfg.SessionSecret)
-		if err != nil {
-			return err
-		}
-		oidc = auth.NewOIDC(cfg.OIDC, cfg.SecureCookies(), sealer)
+		oidc = auth.NewOIDC(cfg.OIDC, cfg.SecureCookies(), auth.NewSealer(cfg.SessionSecret))
 	}
 
 	srv := server.New(cfg, st, oidc, web.Dist(), log)
 	go srv.RunMaintenance(ctx, 10*time.Minute)
 
 	hs := newHTTPServer(cfg.ListenAddr, srv.Handler())
-	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	ln, err := listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		return err
 	}
@@ -413,10 +472,7 @@ func createLocalUser(ctx context.Context, st *store.Store, email, name, password
 	if err := auth.ValidatePassword(password); err != nil {
 		return store.User{}, err
 	}
-	hash, err := auth.HashPassword(password)
-	if err != nil {
-		return store.User{}, err
-	}
+	hash := auth.HashPassword(password)
 	if name == "" {
 		name, _, _ = strings.Cut(email, "@")
 	}

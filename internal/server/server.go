@@ -21,9 +21,11 @@ import (
 // Across every address an account is slowed, never refused: past
 // accountFreeFailures each attempt waits accountDelay, doubling per failure
 // up to accountMaxDelay, so a guesser elsewhere cannot lock the owner out of
-// their correct password. A successful sign-in clears all three. At most
-// waitPerAddress attempts from one address, and waitTotal in all, wait out
-// a slow-down at once; any more get 429 straight away.
+// their correct password. The account's count is also kept in the store
+// (signin_backoff, existing accounts only), so a restart doesn't reset it;
+// the two refusals stay per process. A successful sign-in clears them all.
+// At most waitPerAddress attempts from one address, and waitTotal in all,
+// wait out a slow-down at once; any more get 429 straight away.
 const (
 	accountFailLimit    = 10
 	addressFailLimit    = 50
@@ -102,8 +104,8 @@ func (s *Server) Handler() http.Handler {
 }
 
 // RunMaintenance removes expired sessions, the IDs of expired logout tokens
-// and stale limiter entries until
-// ctx is cancelled.
+// and control-plane assertions, expired counts of failed sign-ins, and
+// stale limiter entries until ctx is cancelled.
 func (s *Server) RunMaintenance(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
@@ -119,6 +121,16 @@ func (s *Server) RunMaintenance(ctx context.Context, every time.Duration) {
 			}
 			if _, err := s.store.DeleteExpiredLogoutJTIs(ctx, s.now()); err != nil {
 				s.log.Warn("expired logout token cleanup failed", "err", err)
+			}
+			if n, err := s.store.DeleteExpiredAssertionJTIs(ctx, s.now()); err != nil {
+				s.log.Warn("expired assertion id cleanup failed", "err", err)
+			} else if n > 0 {
+				s.log.Info("expired assertion ids removed", "count", n)
+			}
+			if n, err := s.store.DeleteExpiredSignInFailures(ctx, s.now()); err != nil {
+				s.log.Warn("expired sign-in failure cleanup failed", "err", err)
+			} else if n > 0 {
+				s.log.Info("expired sign-in failures removed", "count", n)
 			}
 			s.accountLimiter.Sweep()
 			s.addressLimiter.Sweep()

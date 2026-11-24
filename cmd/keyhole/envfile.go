@@ -16,6 +16,13 @@ const envFileMax = 64 << 10
 
 var envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+// statEnvFile and readAllEnv are the stat and read of the env file just
+// opened; neither fails then but by an I/O error, so the tests replace them.
+var (
+	statEnvFile = (*os.File).Stat
+	readAllEnv  = io.ReadAll
+)
+
 // readEnvFile reads the KEY=VALUE file a systemd unit names in
 // EnvironmentFile= (the one `vbcdx install service keyhole-server` writes),
 // so an admin command or `keyhole check` sees exactly the settings the
@@ -37,7 +44,7 @@ func readEnvFile(path string) (map[string]string, error) {
 		return nil, fmt.Errorf("--env-file can't be opened (a symlink is refused): %w", osCause(err))
 	}
 	defer f.Close()
-	fi, err := f.Stat()
+	fi, err := statEnvFile(f)
 	if err != nil {
 		return nil, fmt.Errorf("--env-file: %w", osCause(err))
 	}
@@ -52,7 +59,7 @@ func readEnvFile(path string) (map[string]string, error) {
 	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || (st.Uid != 0 && int(st.Uid) != os.Geteuid()) {
 		return nil, fmt.Errorf("--env-file must be owned by root or this user (uid %d)", os.Geteuid())
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, envFileMax+1))
+	raw, err := readAllEnv(io.LimitReader(f, envFileMax+1))
 	if err != nil {
 		return nil, fmt.Errorf("--env-file: %w", osCause(err))
 	}
@@ -75,7 +82,7 @@ func readEnvFile(path string) (map[string]string, error) {
 		}
 		for _, c := range line {
 			if (c < 0x20 && c != '\t') || c == 0x7f {
-				return nil, fmt.Errorf("--env-file line %d has a control character (0x%02x); only tabs are allowed", n, c)
+				return nil, fmt.Errorf("--env-file line %d has a control character; only tabs are allowed", n)
 			}
 		}
 		text := strings.Trim(string(line), " \t")
@@ -107,7 +114,16 @@ func applyEnvFile(path string, setenv func(k, v string) error) error {
 	}
 	for k, v := range env {
 		if err := setenv(k, v); err != nil {
-			return errors.Join(errors.New("--env-file: setting a key from it failed"), osCause(err))
+			// Only the errno is passed on: another error's text could carry
+			// the key, and a key is never printed.
+			e := errors.New("--env-file: setting a key from it failed")
+			var se *os.SyscallError
+			if errors.As(err, &se) {
+				// se.Err is the bare errno (a syscall.Errno): it carries no
+				// key, where se.Error() would add the call's name.
+				return errors.Join(e, se.Err)
+			}
+			return e
 		}
 	}
 	return nil

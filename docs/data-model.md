@@ -10,13 +10,16 @@ The schema is a port of the JSON Schema on the `data-schema` branch (`mocks/sche
 
 ## How the JSON schema became SQL
 
-There are three migrations. Postgres and SQLite run each file unchanged; the only per-database rewrite is that a `JSONB` column becomes `TEXT` on SQLite.
+There are six migrations. The first three port the JSON schema; the last three are kept apart because each adds one thing the port didn't need (single sign-out, assertion reuse, sign-in back-off). Postgres and SQLite run each file unchanged; the only per-database rewrite is that a `JSONB` column becomes `TEXT` on SQLite.
 
 | File | What |
 |---|---|
 | `0001_init.sql` | The sign-in starter's users, identities and sessions, unchanged. |
 | `0002_shared.sql` | `mocks/schema/shared`: the auth model (the sign-in starter's three tables grow the schema's columns, plus MFA factors, org memberships, suspensions, invitations and support locks); orgs, workspaces, workspace memberships, agents, the audit log, the outbox, outbox consumers and applied events. |
 | `0003_keyhole.sql` | `mocks/schema/keyhole`: org and workspace settings, agent profiles, connectors and sidecars, enrollment tokens, stores, connection tests, event sources, issuer keys, cabinets, keys, Local-store values, tools and published versions, availability and exposure, grants, and per-person notification preferences. |
+| `0004_oidc_logout.sql` | Single sign-out: a session's provider session id and subject, so a back-channel logout token finds every Keyhole session it ends, and the `jti` of each logout token accepted, so a replay is refused. |
+| `0005_assertion_jtis.sql` | The `jti` of every control-plane assertion accepted, until it can no longer verify, so a replay is refused across a restart, a failover or a second instance. |
+| `0006_signin_backoff.sql` | Failed local sign-ins per account, so an account's slow-down survives a restart, a failover or a second instance; keyed by the internal user id, so no email or client address is stored. |
 
 Conventions:
 
@@ -144,7 +147,7 @@ The **OpenBao wizard**, step by step:
 | Step | Field in the mock | Column |
 |---|---|---|
 | Basics | Display name, vault address | `name`, `address` |
-| How Keyhole reaches it | "Reachable from the internet" / "Through a connector" | `route_mode` (`direct` / `connector`), `route_connector_id`, `network_exposure` (`public` / `private`) |
+| How the store is reached (never from the Keyhole server: rule 4) | "Reachable from the internet" / "Through a connector" | `route_mode` (`direct` / `connector`), `route_connector_id`, `network_exposure` (`public` / `private`) |
 | How Keyhole signs in | AppRole: role ID, secret ID | `auth_method = 'approle'`, `auth_mount`, `auth_role_id` (an identifier, stored in the clear); the secret ID is a sealed `secretRef` in `settings.auth.secretId` |
 | | Kubernetes: role | `auth_method = 'kubernetes'`, `auth_role`; `route_mode` must be `connector` (enforced in the API, as the schema's `x-route` says) |
 | | Token | `auth_method = 'token'`; the token is a sealed `secretRef` in `settings.auth.token` |

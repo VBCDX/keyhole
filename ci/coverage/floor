@@ -1,0 +1,4 @@
+# The Go statement-coverage floor, in percent (one decimal at most).
+# covercheck fails CI below it. Never lowered; each test batch raises it,
+# up to 100.0.
+100.0

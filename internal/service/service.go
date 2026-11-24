@@ -49,22 +49,15 @@ const (
 // WriteCSR makes a new Ed25519 key and a CSR for it. The key file is
 // created 0600 and must not exist yet; the CSR is public.
 func WriteCSR(keyPath, csrPath string) error {
-	_, sk, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return err
-	}
-	der, err := x509.MarshalPKCS8PrivateKey(sk)
-	if err != nil {
-		return err
-	}
+	// None of these can fail: crypto/rand never does (Go 1.24+), an
+	// Ed25519 key always marshals, and the request template is fixed.
+	_, sk, _ := ed25519.GenerateKey(rand.Reader)
+	der, _ := x509.MarshalPKCS8PrivateKey(sk)
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 	defer clear(keyPEM)
 	defer clear(der)
-	csr, err := x509.CreateCertificateRequest(rand.Reader,
+	csr, _ := x509.CreateCertificateRequest(rand.Reader,
 		&x509.CertificateRequest{Subject: pkix.Name{CommonName: "keyhole"}}, sk)
-	if err != nil {
-		return err
-	}
 	if err := writeNew(keyPath, keyPEM, 0o600); err != nil {
 		return err
 	}
@@ -75,12 +68,21 @@ func WriteCSR(keyPath, csrPath string) error {
 	return nil
 }
 
+// writeTo, fstatKey and readKey are the file calls the identity code makes
+// on a file it has just created or opened. None fails then but by an I/O
+// error, so the tests replace them to reach those refusals.
+var (
+	writeTo  = func(f *os.File, b []byte) error { _, err := f.Write(b); return err }
+	fstatKey = (*os.File).Stat
+	readKey  = io.ReadAll
+)
+
 func writeNew(path string, b []byte, mode os.FileMode) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return fmt.Errorf("service: create %s: %w", path, err)
 	}
-	_, werr := f.Write(b)
+	werr := writeTo(f, b)
 	cerr := f.Close()
 	if werr != nil || cerr != nil {
 		_ = os.Remove(path)
@@ -102,7 +104,7 @@ func LoadIdentity(certPath, keyPath string) (tls.Certificate, error) {
 		return tls.Certificate{}, fmt.Errorf("service: key file (a symlink is refused): %w", err)
 	}
 	defer kf.Close()
-	fi, err := kf.Stat()
+	fi, err := fstatKey(kf)
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("service: key file: %w", err)
 	}
@@ -116,7 +118,7 @@ func LoadIdentity(certPath, keyPath string) (tls.Certificate, error) {
 	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Geteuid() {
 		return tls.Certificate{}, fmt.Errorf("service: key file %s is not owned by this user (uid %d)", keyPath, os.Geteuid())
 	}
-	keyPEM, err := io.ReadAll(io.LimitReader(kf, 64<<10))
+	keyPEM, err := readKey(io.LimitReader(kf, 64<<10))
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("service: key file: %w", err)
 	}
@@ -128,14 +130,21 @@ func LoadIdentity(certPath, keyPath string) (tls.Certificate, error) {
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("service: identity: %w", err)
 	}
-	leaf, err := x509.ParseCertificate(c.Certificate[0])
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("service: identity: %w", err)
+	return identityFrom(c, certPath)
+}
+
+// identityFrom checks the parsed key pair names this service. X509KeyPair
+// sets c.Leaf (since Go 1.23; Go 1.27 removed the x509keypairleaf GODEBUG
+// that could turn it off, and a binary started with it set exits). A pair
+// with no leaf is still refused here, not used unchecked, in case a later
+// toolchain changes that.
+func identityFrom(c tls.Certificate, certPath string) (tls.Certificate, error) {
+	if c.Leaf == nil {
+		return tls.Certificate{}, fmt.Errorf("service: identity: %s: the certificate has no parsed leaf", certPath)
 	}
-	if !namesService(leaf) {
+	if !namesService(c.Leaf) {
 		return tls.Certificate{}, fmt.Errorf("service: %s does not name %s", certPath, ServiceURI)
 	}
-	c.Leaf = leaf
 	return c, nil
 }
 
@@ -237,10 +246,9 @@ func NewControl(controlURL, serverName string, id tls.Certificate, controlCA *x5
 // Keys fetches the JWK Set the assertion verifier needs
 // (GET /control/v1/keys, which answers {"data": <JWK Set>}).
 func (c *Control) Keys(ctx context.Context) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base.String()+keysPath, nil)
-	if err != nil {
-		return nil, err
-	}
+	// A parsed base URL and a fixed method: the request can't fail to build.
+	// (A nil ctx would; every caller passes its own, never nil.)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, c.base.String()+keysPath, nil)
 	res, err := c.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("service: control keys: %w", err)

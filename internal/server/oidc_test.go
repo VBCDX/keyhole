@@ -84,7 +84,7 @@ func TestZitadelSignInAndSignOut(t *testing.T) {
 }
 
 func TestZitadelProfileInIDToken(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthZitadel, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthZitadel, nil)
 	h.idp.IncludeProfileInIDToken = true
 	h.idp.SetUser(oidctest.User{Subject: "s-2", Email: "id@example.com", Name: "From Token"})
 	c := h.client()
@@ -113,7 +113,7 @@ func assertRejected(t *testing.T, h *harness, c *http.Client, res *http.Response
 }
 
 func TestZitadelRejectsBadState(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthZitadel, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthZitadel, nil)
 	c := h.client()
 	cb, _ := url.Parse(h.oidcFlow(c))
 	q := cb.Query()
@@ -123,28 +123,28 @@ func TestZitadelRejectsBadState(t *testing.T) {
 }
 
 func TestZitadelRejectsBadNonce(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthZitadel, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthZitadel, nil)
 	h.idp.IDTokenClaims = func(claims map[string]any) { claims["nonce"] = "replayed-nonce" }
 	c := h.client()
 	assertRejected(t, h, c, h.do(c, http.MethodGet, h.oidcFlow(c), nil, nil))
 }
 
 func TestZitadelRejectsMissingNonce(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthZitadel, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthZitadel, nil)
 	h.idp.IDTokenClaims = func(claims map[string]any) { delete(claims, "nonce") }
 	c := h.client()
 	assertRejected(t, h, c, h.do(c, http.MethodGet, h.oidcFlow(c), nil, nil))
 }
 
 func TestZitadelRejectsTokenForAnotherClient(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthZitadel, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthZitadel, nil)
 	h.idp.IDTokenClaims = func(claims map[string]any) { claims["aud"] = "some-other-app" }
 	c := h.client()
 	assertRejected(t, h, c, h.do(c, http.MethodGet, h.oidcFlow(c), nil, nil))
 }
 
 func TestZitadelRejectsWrongIssuer(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthZitadel, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthZitadel, nil)
 	h.idp.IDTokenClaims = func(claims map[string]any) { claims["iss"] = "https://evil.example" }
 	c := h.client()
 	assertRejected(t, h, c, h.do(c, http.MethodGet, h.oidcFlow(c), nil, nil))
@@ -153,14 +153,14 @@ func TestZitadelRejectsWrongIssuer(t *testing.T) {
 // A callback URL used in a browser that never started the sign-in (login
 // CSRF / a leaked code) must fail: there is no flow cookie to match.
 func TestZitadelRejectsCallbackWithoutFlowCookie(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthZitadel, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthZitadel, nil)
 	callback := h.oidcFlow(h.client())
 	victim := h.client()
 	assertRejected(t, h, victim, h.do(victim, http.MethodGet, callback, nil, nil))
 }
 
 func TestZitadelCallbackCannotBeReplayed(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthZitadel, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthZitadel, nil)
 	c := h.client()
 	callback := h.oidcFlow(c)
 	h.do(c, http.MethodGet, callback, nil, nil)
@@ -176,7 +176,7 @@ func TestZitadelCallbackCannotBeReplayed(t *testing.T) {
 }
 
 func TestZitadelProviderError(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthZitadel, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthZitadel, nil)
 	c := h.client()
 	cb, _ := url.Parse(h.oidcFlow(c))
 	q := cb.Query()
@@ -187,10 +187,55 @@ func TestZitadelProviderError(t *testing.T) {
 }
 
 func TestZitadelProviderUnreachable(t *testing.T) {
-	h := newHarness(t, storetest.Backends(t)[0], config.AuthZitadel, nil)
+	h := newHarness(t, storetest.SQLite(t), config.AuthZitadel, nil)
 	h.idp.Close()
 	res := h.do(h.client(), http.MethodGet, "/auth/oidc/login", nil, nil)
 	if res.StatusCode != http.StatusFound || res.Header.Get("Location") != "/?error=provider_unavailable" {
 		t.Fatalf("login with the provider down = %d → %q", res.StatusCode, res.Header.Get("Location"))
+	}
+}
+
+// A callback with the right state but neither a code nor an error is
+// refused, as is one whose code the provider won't exchange, a token reply
+// without an id_token, and an ID token whose claims don't decode.
+func TestZitadelRejectsABrokenTokenExchange(t *testing.T) {
+	for name, setup := range map[string]func(h *harness){
+		"the token endpoint refuses": func(h *harness) { h.idp.TokenError = "server_error" },
+		"no id_token":                func(h *harness) { h.idp.TokenResponse = func(r map[string]any) { delete(r, "id_token") } },
+		"an empty id_token":          func(h *harness) { h.idp.TokenResponse = func(r map[string]any) { r["id_token"] = "" } },
+		"an email that isn't text": func(h *harness) {
+			h.idp.IDTokenClaims = func(c map[string]any) { c["email"] = 5 }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, storetest.SQLite(t), config.AuthZitadel, nil)
+			setup(h)
+			c := h.client()
+			assertRejected(t, h, c, h.do(c, http.MethodGet, h.oidcFlow(c), nil, nil))
+		})
+	}
+	t.Run("no code and no error", func(t *testing.T) {
+		h := newHarness(t, storetest.SQLite(t), config.AuthZitadel, nil)
+		c := h.client()
+		cb, _ := url.Parse(h.oidcFlow(c))
+		q := cb.Query()
+		q.Del("code")
+		cb.RawQuery = q.Encode()
+		assertRejected(t, h, c, h.do(c, http.MethodGet, cb.String(), nil, nil))
+	})
+}
+
+// With no name in the ID token or from userinfo, the preferred_username is
+// the user's name.
+func TestZitadelNameFallsBackToPreferredUsername(t *testing.T) {
+	h := newHarness(t, storetest.SQLite(t), config.AuthZitadel, nil)
+	h.idp.SetUser(oidctest.User{Subject: "sub-pat", Email: "pat@example.com"})
+	h.idp.IDTokenClaims = func(c map[string]any) { c["preferred_username"] = "pat" }
+	c := h.client()
+	if res := h.do(c, http.MethodGet, h.oidcFlow(c), nil, nil); res.StatusCode != http.StatusFound || res.Header.Get("Location") != "/" {
+		t.Fatalf("callback = %d → %q", res.StatusCode, res.Header.Get("Location"))
+	}
+	if me, status := h.me(c); status != http.StatusOK || me.User.Name != "pat" {
+		t.Fatalf("me = %d %+v; want the name pat", status, me)
 	}
 }

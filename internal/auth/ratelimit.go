@@ -101,10 +101,20 @@ func (b *Backoff) Delay(key string) time.Duration {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h := b.hits[key]
-	if h == nil || !b.now().Before(h.reset) || h.count < b.free {
+	if h == nil || !b.now().Before(h.reset) {
 		return 0
 	}
-	n := h.count - b.free
+	return b.DelayFor(h.count)
+}
+
+// DelayFor is how long an attempt waits after failures recent failed
+// attempts: nothing for the free ones, then base doubling per further
+// failure, up to max. It only ever delays; no count refuses an attempt.
+func (b *Backoff) DelayFor(failures int) time.Duration {
+	if failures <= 0 || failures < b.free {
+		return 0
+	}
+	n := failures - b.free
 	if n >= 30 {
 		return b.max
 	}

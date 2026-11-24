@@ -46,7 +46,7 @@ type resolveReply struct {
 }
 
 // replyTool is what the sidecar needs to make the call from the agent's
-// host (P4): where, which calls are allowed, and where the value goes. It
+// host: where, which calls are allowed, and where the value goes. It
 // comes from the tool version the grant uses. No secret is in it.
 type replyTool struct {
 	Version   int           `json:"version"`
@@ -76,22 +76,70 @@ type replySlot struct {
 func (rv *Resolver) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /orgs/{orgID}/resolve", rv.resolve)
+	mux.HandleFunc("POST /orgs/{orgID}/granted-tools", rv.grantedTools)
 	return mux
+}
+
+// verify checks a request's Vbcdx-Assertion. A request without a valid one
+// is refused 401 with no audit row: the caller isn't known yet. route names
+// the route in the log.
+func (rv *Resolver) verify(w http.ResponseWriter, r *http.Request, now time.Time, route string) (assertion.Claims, bool) {
+	jws := r.Header.Get(AssertionHeader)
+	if jws == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "a Vbcdx-Assertion is required")
+		return assertion.Claims{}, false
+	}
+	claims, err := rv.Verifier.Verify(r.Context(), jws, now.Unix())
+	if err != nil {
+		rv.Log.Warn(route+": assertion refused", "reason", err.Error())
+		writeError(w, http.StatusUnauthorized, "unauthorized", "the assertion was refused")
+		return assertion.Claims{}, false
+	}
+	return claims, true
+}
+
+// scoped is the refusal (status and audit result) for a verified caller
+// that isn't through a sidecar or isn't in the path's org (rule 3: every
+// request comes through a sidecar, in the org vbcdx-control scoped and
+// asserted). ok when neither.
+func scoped(claims assertion.Claims, org string) (status int, result string, ok bool) {
+	switch {
+	case claims.Sidecar == "":
+		return http.StatusForbidden, "refused: no sidecar", false
+	case claims.Org == nil || claims.Org.ID != org:
+		return http.StatusForbidden, "refused: org not asserted", false
+	}
+	return 0, "", true
+}
+
+// agentNotActive is the audit result for an agent Keyhole doesn't hold as
+// live in the org.
+const agentNotActive = "refused: agent not active"
+
+// live checks the caller against Keyhole's own records, whatever the
+// control plane asserted: an agent needs its agents row in org, not
+// retired (a missing row counts as retired), and no Keyhole profile in any
+// status but active (store.AgentActive). A user passes; its grants still
+// come from its memberships. Any other kind is refused. It runs after scoped, so it only ever looks
+// in the org the assertion names.
+func (rv *Resolver) live(ctx context.Context, claims assertion.Claims, org string) (bool, error) {
+	switch claims.Kind {
+	case "user":
+		return true, nil
+	case "agent":
+		return rv.Store.AgentActive(ctx, org, claims.Sub)
+	}
+	// The verifier admits only those two; any other kind is not live, so
+	// this stays fail-closed if that ever changes.
+	return false, nil
 }
 
 func (rv *Resolver) resolve(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	now := rv.Now()
 	org := r.PathValue("orgID")
-	jws := r.Header.Get(AssertionHeader)
-	if jws == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "a Vbcdx-Assertion is required")
-		return
-	}
-	claims, err := rv.Verifier.Verify(ctx, jws, now.Unix())
-	if err != nil {
-		rv.Log.Warn("resolve: assertion refused", "reason", err.Error())
-		writeError(w, http.StatusUnauthorized, "unauthorized", "the assertion was refused")
+	claims, ok := rv.verify(w, r, now, "resolve")
+	if !ok {
 		return
 	}
 	var req resolveRequest
@@ -106,14 +154,17 @@ func (rv *Resolver) resolve(w http.ResponseWriter, r *http.Request) {
 		rv.audit(ctx, a, now)
 		writeError(w, status, code, "the value can't be resolved")
 	}
-	// Rule 3: every request comes through a sidecar. The org is the one
-	// vbcdx-control scoped and asserted, and it must be the one in the path.
-	switch {
-	case claims.Sidecar == "":
-		refuse(http.StatusForbidden, "forbidden", "refused: no sidecar")
+	if status, result, ok := scoped(claims, org); !ok {
+		refuse(status, "forbidden", result)
 		return
-	case claims.Org == nil || claims.Org.ID != org:
-		refuse(http.StatusForbidden, "forbidden", "refused: org not asserted")
+	}
+	switch live, err := rv.live(ctx, claims, org); {
+	case err != nil:
+		rv.Log.Error("resolve: agent lookup", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "the value can't be resolved")
+		return
+	case !live:
+		refuse(http.StatusForbidden, "forbidden", agentNotActive)
 		return
 	}
 	slot, err := rv.Store.ResolveSlot(ctx, org, claims.Kind, claims.Sub, req.Tool, req.Slot)
@@ -160,8 +211,16 @@ func (rv *Resolver) resolve(w http.ResponseWriter, r *http.Request) {
 		refuse(http.StatusBadRequest, "bad_request", "refused: bad eph_pub")
 		return
 	}
+	// The release and its record are one unit: the "resolved" row is
+	// written (and committed: one statement) before the reply, and with no
+	// row nothing is released.
 	a.OK, a.Result = true, "resolved"
-	rv.audit(ctx, a, now)
+	if err := rv.Store.AuditResolve(ctx, a, now); err != nil {
+		sealed = seal.Sealed{} // the plaintext is already cleared; drop the ciphertext too
+		rv.Log.Error("resolve: the audit row failed; nothing released", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "the value can't be resolved")
+		return
+	}
 	writeJSON(w, http.StatusOK, resolveReply{Sealed: sealed, JTI: claims.JTI, TTL: slot.TTL, Tool: tool})
 }
 
@@ -194,8 +253,25 @@ func toolReply(r store.ResolvedSlot, slotName string) (replyTool, bool) {
 	return replyTool{}, false
 }
 
+// audit writes a refusal's audit row. A refusal releases nothing, so one
+// whose row can't be written is still refused, and the failure logged.
 func (rv *Resolver) audit(ctx context.Context, a store.ResolveAudit, now time.Time) {
 	if err := rv.Store.AuditResolve(ctx, a, now); err != nil {
 		rv.Log.Error("resolve: audit row", "err", err)
 	}
+}
+
+// StoreReplay is the durable assertion Replay: each accepted jti is a row
+// in st (one insert-or-refuse statement), so a restart, a failover or a
+// second instance on the same store still refuses a replay.
+func StoreReplay(st *store.Store) assertion.Replay { return storeReplay{st} }
+
+type storeReplay struct{ st *store.Store }
+
+func (r storeReplay) Remember(ctx context.Context, jti string, until, _ int64) error {
+	err := r.st.RememberAssertionJTI(ctx, jti, time.Unix(until, 0))
+	if errors.Is(err, store.ErrReplayedAssertion) {
+		return assertion.ErrReplayed
+	}
+	return err
 }

@@ -16,75 +16,77 @@ import (
 )
 
 func TestUserCreateCommand(t *testing.T) {
-	b := storetest.Backends(t)[0]
-	t.Setenv("DATABASE_URL", b.URL)
-	var out bytes.Buffer
-	ctx := context.Background()
+	storetest.Run(t, func(t *testing.T, b storetest.Backend) {
+		t.Setenv("DATABASE_URL", b.URL)
+		var out bytes.Buffer
+		ctx := context.Background()
 
-	err := userCmd(ctx, []string{"create", "--email", "Alex@Example.com", "--name", "Alex", "--password-stdin"},
-		strings.NewReader("correct horse battery\n"), &out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(out.String(), "created alex@example.com") {
-		t.Fatalf("output %q", out.String())
-	}
-
-	st := storetest.Open(t, b)
-	_, hash, err := st.LocalCredentials(ctx, "alex@example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, _ := auth.VerifyPassword(hash, "correct horse battery"); !ok {
-		t.Fatal("stored hash does not verify the password given on stdin")
-	}
-
-	for name, args := range map[string][]string{
-		"duplicate":    {"create", "--email", "alex@example.com", "--password-stdin"},
-		"no email":     {"create", "--password-stdin"},
-		"bad email":    {"create", "--email", "not-an-email", "--password-stdin"},
-		"no create":    {"delete"},
-		"unknown flag": {"create", "--admin"},
-	} {
-		if err := userCmd(ctx, args, strings.NewReader("correct horse battery\n"), io.Discard); err == nil {
-			t.Errorf("%s: succeeded", name)
+		err := userCmd(ctx, []string{"create", "--email", "Alex@Example.com", "--name", "Alex", "--password-stdin"},
+			strings.NewReader("correct horse battery\n"), &out)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if err := userCmd(ctx, []string{"create", "--email", "short@example.com", "--password-stdin"},
-		strings.NewReader("short\n"), io.Discard); err == nil {
-		t.Error("short password accepted")
-	}
+		if !strings.Contains(out.String(), "created alex@example.com") {
+			t.Fatalf("output %q", out.String())
+		}
+
+		st := storetest.Open(t, b)
+		_, hash, err := st.LocalCredentials(ctx, "alex@example.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := auth.VerifyPassword(hash, "correct horse battery"); !ok {
+			t.Fatal("stored hash does not verify the password given on stdin")
+		}
+
+		for name, args := range map[string][]string{
+			"duplicate":    {"create", "--email", "alex@example.com", "--password-stdin"},
+			"no email":     {"create", "--password-stdin"},
+			"bad email":    {"create", "--email", "not-an-email", "--password-stdin"},
+			"no create":    {"delete"},
+			"unknown flag": {"create", "--admin"},
+		} {
+			if err := userCmd(ctx, args, strings.NewReader("correct horse battery\n"), io.Discard); err == nil {
+				t.Errorf("%s: succeeded", name)
+			}
+		}
+		if err := userCmd(ctx, []string{"create", "--email", "short@example.com", "--password-stdin"},
+			strings.NewReader("short\n"), io.Discard); err == nil {
+			t.Error("short password accepted")
+		}
+	})
 }
 
 func TestBootstrapOnlyIntoEmptyDatabase(t *testing.T) {
-	b := storetest.Backends(t)[0]
-	st := storetest.Open(t, b)
-	ctx := context.Background()
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	boot := config.Bootstrap{Email: "admin@example.com", Name: "Admin", Password: "bootstrap password"}
+	storetest.Run(t, func(t *testing.T, b storetest.Backend) {
+		st := storetest.Open(t, b)
+		ctx := context.Background()
+		log := slog.New(slog.NewTextHandler(io.Discard, nil))
+		boot := config.Bootstrap{Email: "admin@example.com", Name: "Admin", Password: "bootstrap password"}
 
-	if err := bootstrapAdmin(ctx, st, config.Bootstrap{}, log); err != nil {
-		t.Fatal(err)
-	}
-	if n, _ := st.CountUsers(ctx); n != 0 {
-		t.Fatal("bootstrap with no variables created a user")
-	}
-	if err := bootstrapAdmin(ctx, st, boot, log); err != nil {
-		t.Fatal(err)
-	}
-	if n, _ := st.CountUsers(ctx); n != 1 {
-		t.Fatalf("users = %d after bootstrap, want 1", n)
-	}
-	// Second start with the variables still set, and a changed password:
-	// nothing happens, the original password stays.
-	boot.Password = "a different password"
-	if err := bootstrapAdmin(ctx, st, boot, log); err != nil {
-		t.Fatal(err)
-	}
-	_, hash, _ := st.LocalCredentials(ctx, "admin@example.com")
-	if ok, _ := auth.VerifyPassword(hash, "bootstrap password"); !ok {
-		t.Fatal("bootstrap ran again on a non-empty database")
-	}
+		if err := bootstrapAdmin(ctx, st, config.Bootstrap{}, log); err != nil {
+			t.Fatal(err)
+		}
+		if n, _ := st.CountUsers(ctx); n != 0 {
+			t.Fatal("bootstrap with no variables created a user")
+		}
+		if err := bootstrapAdmin(ctx, st, boot, log); err != nil {
+			t.Fatal(err)
+		}
+		if n, _ := st.CountUsers(ctx); n != 1 {
+			t.Fatalf("users = %d after bootstrap, want 1", n)
+		}
+		// Second start with the variables still set, and a changed password:
+		// nothing happens, the original password stays.
+		boot.Password = "a different password"
+		if err := bootstrapAdmin(ctx, st, boot, log); err != nil {
+			t.Fatal(err)
+		}
+		_, hash, _ := st.LocalCredentials(ctx, "admin@example.com")
+		if ok, _ := auth.VerifyPassword(hash, "bootstrap password"); !ok {
+			t.Fatal("bootstrap ran again on a non-empty database")
+		}
+	})
 }
 
 func TestHelpPrintsUsageWithoutServing(t *testing.T) {

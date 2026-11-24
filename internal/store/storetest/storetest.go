@@ -26,15 +26,33 @@ type Backend struct {
 // Backends returns one fresh, empty database per available backend.
 func Backends(t testing.TB) []Backend {
 	t.Helper()
-	bs := []Backend{{Name: "sqlite", URL: "sqlite://" + filepath.Join(t.TempDir(), "keyhole.db")}}
+	bs := []Backend{SQLite(t)}
+	if pg, ok := Postgres(t); ok {
+		bs = append(bs, pg)
+	}
+	return bs
+}
+
+// SQLite returns a fresh, empty SQLite database. A test that needs only
+// SQLite uses it rather than Backends, which also creates (and drops) a
+// Postgres schema.
+func SQLite(t testing.TB) Backend {
+	t.Helper()
+	return Backend{Name: "sqlite", URL: "sqlite://" + filepath.Join(t.TempDir(), "keyhole.db")}
+}
+
+// Postgres returns a fresh, empty Postgres schema, and false when no test
+// Postgres is configured (a test failure instead when one is required).
+func Postgres(t testing.TB) (Backend, bool) {
+	t.Helper()
 	pg := os.Getenv("KEYHOLE_TEST_POSTGRES_URL")
 	if pg == "" {
 		if os.Getenv("KEYHOLE_TEST_REQUIRE_POSTGRES") == "1" {
 			t.Fatal("KEYHOLE_TEST_REQUIRE_POSTGRES=1 but KEYHOLE_TEST_POSTGRES_URL is not set")
 		}
-		return bs
+		return Backend{}, false
 	}
-	return append(bs, Backend{Name: "postgres", URL: freshSchema(t, pg)})
+	return Backend{Name: "postgres", URL: freshSchema(t, pg)}, true
 }
 
 // Run calls fn once per backend as a subtest.

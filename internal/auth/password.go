@@ -49,16 +49,15 @@ func ValidatePassword(pw string) error {
 }
 
 // HashPassword returns a PHC-format argon2id hash:
-// $argon2id$v=19$m=19456,t=2,p=1$<salt>$<key>
-func HashPassword(pw string) (string, error) {
+// $argon2id$v=19$m=19456,t=2,p=1$<salt>$<key>. It can't fail: crypto/rand
+// never does (since Go 1.24 a failure crashes the program).
+func HashPassword(pw string) string {
 	salt := make([]byte, argonSaltLen)
-	if _, err := rand.Read(salt); err != nil {
-		return "", err
-	}
+	_, _ = rand.Read(salt)
 	key := argon2.IDKey([]byte(pw), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
 	enc := base64.RawStdEncoding
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
-		argon2.Version, argonMemory, argonTime, argonThreads, enc.EncodeToString(salt), enc.EncodeToString(key)), nil
+		argon2.Version, argonMemory, argonTime, argonThreads, enc.EncodeToString(salt), enc.EncodeToString(key))
 }
 
 // VerifyPassword reports whether pw matches the PHC-format hash. The
@@ -100,13 +99,7 @@ func VerifyPassword(hash, pw string) (bool, error) {
 
 // dummyHash is verified against when an account does not exist, so a
 // sign-in for an unknown email costs the same time as a wrong password.
-var dummyHash = sync.OnceValue(func() string {
-	h, err := HashPassword("keyhole-timing-equaliser")
-	if err != nil {
-		panic(err)
-	}
-	return h
-})
+var dummyHash = sync.OnceValue(func() string { return HashPassword("keyhole-timing-equaliser") })
 
 // BurnPasswordCheck spends the same work as one VerifyPassword call.
 func BurnPasswordCheck(pw string) { _, _ = VerifyPassword(dummyHash(), pw) }

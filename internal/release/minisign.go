@@ -133,16 +133,12 @@ func (s *SecretKey) Public() PublicKey {
 }
 
 // GenerateKey makes a new key (for tests and the contract signature).
-func GenerateKey() (*SecretKey, error) {
-	_, key, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, err
-	}
+func GenerateKey() *SecretKey {
+	// crypto/rand never fails (Go 1.24+), so neither can these.
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
 	s := &SecretKey{key: key}
-	if _, err := rand.Read(s.id[:]); err != nil {
-		return nil, err
-	}
-	return s, nil
+	_, _ = rand.Read(s.id[:])
+	return s
 }
 
 func (s *SecretKey) checksum() [32]byte {

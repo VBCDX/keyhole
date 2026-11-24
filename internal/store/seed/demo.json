@@ -1364,6 +1364,7 @@
          "name": "limit",
          "type": "integer",
          "required": false,
+         "in": "query",
          "description": "How many charges to return (1–100). Defaults to 10."
         }
        ]
@@ -1379,6 +1380,7 @@
          "name": "id",
          "type": "string",
          "required": true,
+         "in": "path",
          "description": "The charge id, starting with ch_."
         }
        ]
@@ -1423,6 +1425,7 @@
          "name": "owner",
          "type": "string",
          "required": true,
+         "in": "path",
          "description": "Repository owner."
         },
         {
@@ -1430,6 +1433,7 @@
          "name": "repo",
          "type": "string",
          "required": true,
+         "in": "path",
          "description": "Repository name."
         },
         {
@@ -1437,6 +1441,7 @@
          "name": "state",
          "type": "string",
          "required": false,
+         "in": "query",
          "description": "open, closed, or all."
         }
        ]
@@ -1452,6 +1457,7 @@
          "name": "owner",
          "type": "string",
          "required": true,
+         "in": "path",
          "description": "Repository owner."
         },
         {
@@ -1459,6 +1465,7 @@
          "name": "repo",
          "type": "string",
          "required": true,
+         "in": "path",
          "description": "Repository name."
         },
         {
@@ -1466,6 +1473,7 @@
          "name": "title",
          "type": "string",
          "required": true,
+         "in": "body",
          "description": "Issue title."
         }
        ]
@@ -1510,6 +1518,7 @@
          "name": "channel",
          "type": "string",
          "required": true,
+         "in": "body",
          "description": "Channel id or #name."
         },
         {
@@ -1517,6 +1526,7 @@
          "name": "text",
          "type": "string",
          "required": true,
+         "in": "body",
          "description": "Message text."
         }
        ]
@@ -1567,6 +1577,7 @@
           "name": "limit",
           "type": "integer",
           "required": false,
+          "in": "query",
           "description": "How many charges to return (1–100). Defaults to 10."
          }
         ]
@@ -1582,6 +1593,7 @@
           "name": "id",
           "type": "string",
           "required": true,
+          "in": "path",
           "description": "The charge id, starting with ch_."
          }
         ]
@@ -1628,6 +1640,7 @@
           "name": "owner",
           "type": "string",
           "required": true,
+          "in": "path",
           "description": "Repository owner."
          },
          {
@@ -1635,6 +1648,7 @@
           "name": "repo",
           "type": "string",
           "required": true,
+          "in": "path",
           "description": "Repository name."
          },
          {
@@ -1642,6 +1656,7 @@
           "name": "state",
           "type": "string",
           "required": false,
+          "in": "query",
           "description": "open, closed, or all."
          }
         ]
@@ -1657,6 +1672,7 @@
           "name": "owner",
           "type": "string",
           "required": true,
+          "in": "path",
           "description": "Repository owner."
          },
          {
@@ -1664,6 +1680,7 @@
           "name": "repo",
           "type": "string",
           "required": true,
+          "in": "path",
           "description": "Repository name."
          },
          {
@@ -1671,6 +1688,7 @@
           "name": "title",
           "type": "string",
           "required": true,
+          "in": "body",
           "description": "Issue title."
          }
         ]

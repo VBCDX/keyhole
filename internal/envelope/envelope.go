@@ -56,9 +56,7 @@ func (k *KEK) Ref() string { return k.ref }
 // file is created with mode 0600 and must not exist yet.
 func GenerateKEK(path string) error {
 	key := make([]byte, kekLen)
-	if _, err := rand.Read(key); err != nil {
-		return err
-	}
+	_, _ = rand.Read(key) // crypto/rand never fails (since Go 1.24 a failure crashes the program)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("envelope: create KEK file: %w", err)
@@ -81,6 +79,13 @@ var geteuid = os.Geteuid
 // writeKEK is io.WriteString; a test swaps it to fail a write.
 var writeKEK = io.WriteString
 
+// statKEK and readKEK are the Stat and read of the opened KEK file; a test
+// swaps them to show a failure there refuses the file.
+var (
+	statKEK = (*os.File).Stat
+	readKEK = io.ReadAll
+)
+
 // maxKEKFile bounds the read: the one-line form is 44 base64 characters
 // and a newline.
 const maxKEKFile = 64
@@ -96,7 +101,7 @@ func LoadKEK(path string) (*KEK, error) {
 		return nil, fmt.Errorf("envelope: KEK file (a symlink is refused): %w", err)
 	}
 	defer f.Close()
-	fi, err := f.Stat()
+	fi, err := statKEK(f)
 	if err != nil {
 		return nil, fmt.Errorf("envelope: KEK file: %w", err)
 	}
@@ -109,7 +114,7 @@ func LoadKEK(path string) (*KEK, error) {
 	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != geteuid() {
 		return nil, fmt.Errorf("envelope: KEK file %s is not owned by this user (uid %d)", path, geteuid())
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxKEKFile+1))
+	raw, err := readKEK(io.LimitReader(f, maxKEKFile+1))
 	defer clear(raw)
 	if err != nil {
 		return nil, fmt.Errorf("envelope: KEK file: %w", err)
@@ -124,10 +129,7 @@ func LoadKEK(path string) (*KEK, error) {
 	if err != nil || len(key) != kekLen || strings.ContainsAny(text, "\r\n") {
 		return nil, fmt.Errorf("envelope: KEK file %s does not hold a base64 %d-byte key", path, kekLen)
 	}
-	aead, err := newAEAD(key)
-	if err != nil {
-		return nil, err
-	}
+	aead, _ := newAEAD(key) // a 32-byte key: AES-256 can't refuse it
 	sum := sha256.Sum256(key)
 	return &KEK{ref: "file:" + hex.EncodeToString(sum[:8]), aead: aead}, nil
 }
@@ -170,14 +172,9 @@ func (k *KEK) Seal(aad, plaintext []byte) (Envelope, error) {
 		return Envelope{}, fmt.Errorf("envelope: a value must be 1 to %d bytes", MaxValue)
 	}
 	dek := make([]byte, kekLen)
-	if _, err := rand.Read(dek); err != nil {
-		return Envelope{}, err
-	}
+	_, _ = rand.Read(dek) // crypto/rand never fails
 	defer clear(dek)
-	aead, err := newAEAD(dek)
-	if err != nil {
-		return Envelope{}, err
-	}
+	aead, _ := newAEAD(dek) // a 32-byte key: AES-256 can't refuse it
 	nonce := randNonce(aead)
 	wrapNonce := randNonce(k.aead)
 	return Envelope{
@@ -233,8 +230,6 @@ func newAEAD(key []byte) (cipher.AEAD, error) {
 
 func randNonce(a cipher.AEAD) []byte {
 	n := make([]byte, a.NonceSize())
-	if _, err := rand.Read(n); err != nil {
-		panic(err) // crypto/rand.Read never fails on supported platforms
-	}
+	_, _ = rand.Read(n) // crypto/rand never fails (since Go 1.24 a failure crashes the program)
 	return n
 }

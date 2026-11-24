@@ -140,7 +140,7 @@ func TestEntryPathsCreateThePrivateModesUnderUmask022(t *testing.T) {
 	}
 }
 
-// AC5 through main(): a database and DATA_DIR an older release left
+// Through main(): a database and DATA_DIR an older release left
 // readable are tightened by any command that opens the store, with the
 // warning on stderr; keyhole check only reports them.
 func TestMainTightensALooseStoreAndCheckOnlyReports(t *testing.T) {

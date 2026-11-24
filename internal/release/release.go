@@ -28,6 +28,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 // Package is the npm meta package; Binary is the one file each platform
@@ -77,20 +78,45 @@ func marshal(v any) []byte {
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(v); err != nil {
-		panic(err) // only maps, strings and slices are encoded here
-	}
+	_ = enc.Encode(v) // only maps, strings, ints and slices: it can't fail
 	return buf.Bytes()
 }
 
+// readBinary reads the binary Pack packs. A regular file Pack has just
+// listed can't fail to read except by a race or an I/O error, so the
+// tests replace it to reach that refusal.
+var readBinary = os.ReadFile
+
+// write writes b to path with mode, making its directory. A regular file
+// there is replaced; a symlink there is refused (O_NOFOLLOW), so a release
+// file or signature is never written through a link to somewhere else.
 func write(path string, b []byte, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, b, mode); err != nil {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, mode)
+	if err != nil {
 		return err
 	}
-	return os.Chmod(path, mode) // WriteFile's mode is cut by the umask
+	// The open's mode is cut by the umask, and a file that was there keeps
+	// its old mode: set it on the open file, never by path.
+	if err := errors.Join(fillFile(f, b, mode), closeFile(f)); err != nil {
+		// What this call opened (and truncated) is never left half written:
+		// remove it, and say so if that fails.
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
+}
+
+// closeFile closes f; a close that fails (the data may not be on disk)
+// counts as a failed write. The tests replace it to reach that.
+var closeFile = (*os.File).Close
+
+// fillFile writes b to f and sets its mode. Writing to a file just opened
+// can fail only by an I/O error, so the tests replace it.
+var fillFile = func(f *os.File, b []byte, mode os.FileMode) error {
+	_, err := f.Write(b)
+	return errors.Join(err, f.Chmod(mode))
 }
 
 // readSums reads dist/SHA256SUMS as `sha256sum` writes it: one line,
@@ -145,16 +171,16 @@ func Pack(version, dist, out string) ([]string, error) {
 	if want := []string{"SHA256SUMS", Binary}; !slices.Equal(names, want) {
 		return nil, fmt.Errorf("pack: %s holds %q; a release is exactly %q", dist, names, want)
 	}
-	if fi, err := os.Lstat(filepath.Join(dist, Binary)); err != nil {
-		return nil, err
-	} else if !fi.Mode().IsRegular() {
+	// entries is sorted by name, so the binary is the second. Its type is
+	// the lstat one: a symlink, directory or device is refused here.
+	if !entries[1].Type().IsRegular() {
 		return nil, fmt.Errorf("pack: %s is not a regular file", filepath.Join(dist, Binary))
 	}
 	want, err := readSums(dist)
 	if err != nil {
 		return nil, fmt.Errorf("pack: %w", err)
 	}
-	bin, err := os.ReadFile(filepath.Join(dist, Binary))
+	bin, err := readBinary(filepath.Join(dist, Binary))
 	if err != nil {
 		return nil, err
 	}
@@ -165,14 +191,19 @@ func Pack(version, dist, out string) ([]string, error) {
 		return nil, fmt.Errorf("pack: %s does not match SHA256SUMS", filepath.Join(dist, Binary))
 	}
 
+	// Every file is planned, then written in one loop.
+	type planned struct {
+		path string
+		data []byte
+		mode os.FileMode
+	}
+	var plan []planned
 	files := map[string]string{}
 	optional := map[string]string{}
 	for _, p := range Platforms {
 		name := Package + "-" + p.ID
 		key := name + "/bin/" + Binary
-		if err := write(filepath.Join(out, filepath.FromSlash(key)), bin, 0o755); err != nil {
-			return nil, err
-		}
+		plan = append(plan, planned{filepath.Join(out, filepath.FromSlash(key)), bin, 0o755})
 		files[key] = hash
 		manifest := map[string]any{
 			"name":        name,
@@ -184,9 +215,7 @@ func Pack(version, dist, out string) ([]string, error) {
 			"libc":        []string{p.Libc},
 			"files":       []string{"bin/"},
 		}
-		if err := write(filepath.Join(out, filepath.FromSlash(name), "package.json"), marshal(manifest), 0o644); err != nil {
-			return nil, err
-		}
+		plan = append(plan, planned{filepath.Join(out, filepath.FromSlash(name), "package.json"), marshal(manifest), 0o644})
 		optional[name] = version
 	}
 	// No `scripts` and no `bin` anywhere: nothing runs at install time, and the
@@ -199,13 +228,14 @@ func Pack(version, dist, out string) ([]string, error) {
 		"files":                []string{"checksums.json", "checksums.json.minisig"},
 		"optionalDependencies": optional,
 	}
-	if err := write(filepath.Join(out, filepath.FromSlash(Package), "package.json"), marshal(meta), 0o644); err != nil {
-		return nil, err
-	}
+	plan = append(plan, planned{filepath.Join(out, filepath.FromSlash(Package), "package.json"), marshal(meta), 0o644})
 	sums := marshal(map[string]any{"schema": 1, "package": Package, "version": version, "files": files})
 	copies := []string{filepath.Join(out, "checksums.json"), filepath.Join(out, filepath.FromSlash(Package), "checksums.json")}
 	for _, c := range copies {
-		if err := write(c, sums, 0o644); err != nil {
+		plan = append(plan, planned{c, sums, 0o644})
+	}
+	for _, f := range plan {
+		if err := write(f.path, f.data, f.mode); err != nil {
 			return nil, err
 		}
 	}
@@ -312,10 +342,7 @@ func ContractSign(files []string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sk, err := GenerateKey()
-	if err != nil {
-		return "", err
-	}
+	sk := GenerateKey()
 	defer sk.wipe()
 	if err := writeSignatures(files, sk.Sign(data, comment, ContractUntrustedComment)); err != nil {
 		return "", err
@@ -323,9 +350,20 @@ func ContractSign(files []string) (string, error) {
 	return sk.Public().String(), nil
 }
 
+// writeMinisig writes one signature file. The tests replace it to make a
+// written signature impossible to remove.
+var writeMinisig = write
+
+// writeSignatures writes sig next to each file. If one can't be written,
+// the ones this call already wrote are removed (and a removal that fails
+// is reported), so a release is never left half signed. The path that
+// failed is left alone: it may be a symlink write refused.
 func writeSignatures(files []string, sig []byte) error {
-	for _, f := range files {
-		if err := write(f+".minisig", sig, 0o644); err != nil {
+	for i, f := range files {
+		if err := writeMinisig(f+".minisig", sig, 0o644); err != nil {
+			for _, done := range files[:i] {
+				err = errors.Join(err, os.Remove(done+".minisig"))
+			}
 			return err
 		}
 	}

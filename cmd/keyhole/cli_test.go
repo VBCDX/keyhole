@@ -54,7 +54,7 @@ func noServe(t *testing.T) func(context.Context) error {
 	}
 }
 
-// AC1 + AC3: <command> [<sub>] --help and -h, for every
+// <command> [<sub>] --help and -h, for every
 // command the top-level usage lists: no error, that command's usage on
 // stdout with --flag forms, nothing from Go's flag package.
 func TestEveryCommandHasItsOwnHelp(t *testing.T) {
@@ -98,7 +98,7 @@ func TestEveryCommandHasItsOwnHelp(t *testing.T) {
 	}
 }
 
-// AC2: healthcheck --help prints help and dials nothing. The control:
+// `healthcheck --help` prints help and dials nothing. The control:
 // without --help the same setup does dial, so the listener would see it.
 func TestHealthcheckHelpDialsNothing(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -141,7 +141,7 @@ func TestHealthcheckHelpDialsNothing(t *testing.T) {
 	}
 }
 
-// AC4: a wrong command line exits 2, a failed command 1, success 0.
+// A wrong command line exits 2, a failed command 1, success 0.
 func TestExitCodes(t *testing.T) {
 	ctx := context.Background()
 	for _, c := range []struct {
@@ -420,7 +420,7 @@ func TestShownNameEchoesOnlyCommandShapedWords(t *testing.T) {
 	}
 }
 
-// AC1: a malformed --email is a usage error (2) found before
+// A malformed --email is a usage error (2) found before
 // anything opens, and the typed value is never echoed.
 func TestUserCreateRefusesAMalformedEmailBeforeOpeningAnything(t *testing.T) {
 	const canary = "CANARYnoat9"
@@ -442,7 +442,7 @@ func TestUserCreateRefusesAMalformedEmailBeforeOpeningAnything(t *testing.T) {
 	}
 }
 
-// AC2: help needs no settings, so --env-file isn't read for it:
+// Help needs no settings, so --env-file isn't read for it:
 // a missing file doesn't stop `<command> --help`, `--help` or `help`. The
 // control: a real command still reads the file and fails on a missing one.
 func TestHelpDoesNotReadTheEnvFile(t *testing.T) {
@@ -473,7 +473,7 @@ type failingVar struct{}
 func (failingVar) String() string   { return "" }
 func (failingVar) Set(string) error { return errors.New("rejected for -org: try again") }
 
-// AC3: the flag named in "a bad value for --x" is the one Go
+// The flag named in "a bad value for --x" is the one Go
 // reports, read after its quoted value: neither the typed value nor a
 // flag's own error text can choose another one.
 func TestABadValueNamesTheRealFlag(t *testing.T) {
@@ -523,7 +523,7 @@ func TestABadValueNamesOnlyADefinedFlag(t *testing.T) {
 	}
 }
 
-// AC4: the leading-dash check on an unknown command isn't dead:
+// The leading-dash check on an unknown command isn't dead:
 // shownName strips dashes, so without it `--bogus` would be named "bogus".
 func TestAnUnknownDashCommandIsNotNamed(t *testing.T) {
 	err := run(context.Background(), []string{"--bogus"}, strings.NewReader(""), io.Discard, noServe(t))

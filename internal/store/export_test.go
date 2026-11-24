@@ -23,3 +23,10 @@ func InsertLocalValueForTest(ctx context.Context, s *Store, orgID, keyID string,
 // PermissionRefusal exposes the EACCES refusal, so root CI (which opens
 // everything) can test both of its messages.
 func PermissionRefusal(p string, err error) error { return permissionRefusal(p, err) }
+
+// MigrateOf runs the store's migrations again, for tests of a store opened
+// with OpenWithFaultsUnmigrated.
+func MigrateOf(ctx context.Context, s *Store) error { return s.migrate(ctx) }
+
+// SchemaIsCurrentOf runs OpenReadOnly's schema check on any store.
+func SchemaIsCurrentOf(ctx context.Context, s *Store) error { return s.schemaIsCurrent(ctx) }

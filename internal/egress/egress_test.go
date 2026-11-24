@@ -73,6 +73,10 @@ var allowed = []string{
 	// pinned here like a client.
 	"internal/store/store.go open sql.Open",
 	"internal/store/store.go open sql.Open",
+	// The same two connections, opened read-only (store.OpenReadOnly, for
+	// `keyhole keys verify`): the same DATABASE_URL, no other destination.
+	"internal/store/store.go openReadOnly sql.Open",
+	"internal/store/store.go openReadOnly sql.Open",
 }
 
 // netRoots are the packages that reach the network or start a process. A

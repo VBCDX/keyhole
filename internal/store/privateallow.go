@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -101,25 +102,45 @@ func NormalizePrivateAllow(entries []string) ([]string, error) {
 	return slices.Compact(out), nil
 }
 
-// checkSnapshotPrivateAllow checks a tool_versions fixture row's snapshot:
-// its privateAllow, when present, must be a list that normalizes unchanged.
-func checkSnapshotPrivateAllow(snapshot any) error {
-	var raw []byte
-	switch s := snapshot.(type) {
-	case string:
-		raw = []byte(s)
-	default:
-		b, err := json.Marshal(s)
-		if err != nil {
-			return err
-		}
-		raw = b
+// checkSnapshot checks a tool_versions fixture row's snapshot: it decodes
+// into a ToolSnapshot with no unknown field, passes ValidateToolSnapshot,
+// and its privateAllow is already canonical.
+func checkSnapshot(snapshot any) error {
+	raw, err := snapshotBytes(snapshot)
+	if err != nil {
+		return err
 	}
+	if err := checkSnapshotPrivateAllow(raw); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var snap ToolSnapshot
+	if err := dec.Decode(&snap); err != nil {
+		return fmt.Errorf("%w: snapshot: %s", ErrBadTool, decodeProblem(err))
+	}
+	_, err = ValidateToolSnapshot(snap)
+	return err
+}
+
+// snapshotBytes is a fixture row's snapshot as JSON: a string as given, any
+// other value marshalled.
+func snapshotBytes(snapshot any) ([]byte, error) {
+	if s, ok := snapshot.(string); ok {
+		return []byte(s), nil
+	}
+	return json.Marshal(snapshot)
+}
+
+// checkSnapshotPrivateAllow checks a tool_versions fixture row's snapshot
+// (as JSON): its privateAllow, when present, must be a list that normalizes
+// unchanged.
+func checkSnapshotPrivateAllow(raw []byte) error {
 	var snap struct {
 		PrivateAllow *[]string `json:"privateAllow"`
 	}
 	if err := json.Unmarshal(raw, &snap); err != nil {
-		return fmt.Errorf("snapshot: %w", err)
+		return fmt.Errorf("%w: snapshot: %s", ErrBadTool, decodeProblem(err))
 	}
 	if snap.PrivateAllow == nil {
 		return nil
@@ -205,14 +226,9 @@ func (s *Store) SetToolPrivateAllow(ctx context.Context, orgID, toolID string, e
 			return nil
 		}
 		snap["privateAllow"] = allow
-		next, err := json.Marshal(snap)
-		if err != nil {
-			return err
-		}
-		changes, err := json.Marshal(map[string]any{"privateAllow": map[string]any{"from": current, "to": allow}})
-		if err != nil {
-			return err
-		}
+		// Both are JSON-decoded values and string lists: they can't fail.
+		next, _ := json.Marshal(snap)
+		changes, _ := json.Marshal(map[string]any{"privateAllow": map[string]any{"from": current, "to": allow}})
 		at := millis(now)
 		// The next version after every one that exists, published or not.
 		var newVersion int
@@ -243,7 +259,7 @@ func (s *Store) SetToolPrivateAllow(ctx context.Context, orgID, toolID string, e
 			(id, org_id, workspace_id, app, shared, type, severity, at, actor_kind, actor_id, actor_label,
 			 subject_kind, subject_id, subject_label, object, result, trk, expire_at)
 			VALUES (?, ?, NULL, 'keyhole', FALSE, 'admin', 'ok', ?, 'system', ?, ?, 'tool', ?, ?, ?, 'tool version published', ?, ?)`),
-			newPrefixedID("ev"), orgID, at, actorID, actorID, toolID, toolID,
+			newAuditID(now), orgID, at, actorID, actorID, toolID, toolID,
 			fmt.Sprintf("version %d: privateAllow %v", newVersion, allow), newPrefixedID("trk"), millis(now.AddDate(0, 0, retention))); err != nil {
 			return err
 		}
@@ -251,4 +267,18 @@ func (s *Store) SetToolPrivateAllow(ctx context.Context, orgID, toolID string, e
 		return nil
 	})
 	return res, err
+}
+
+// decodeProblem names what was wrong with a snapshot without quoting it: an
+// unknown or mistyped field by name, a syntax error by offset.
+func decodeProblem(err error) string {
+	var typ *json.UnmarshalTypeError
+	switch {
+	case errors.As(err, &typ):
+		return fmt.Sprintf("field %s has the wrong type", typ.Field)
+	case strings.HasPrefix(err.Error(), "json: unknown field "):
+		return "an unknown field " + strings.TrimPrefix(err.Error(), "json: unknown field ")
+	default:
+		return "not valid JSON" // a syntax error's text can quote the input
+	}
 }

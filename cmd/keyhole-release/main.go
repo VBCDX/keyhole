@@ -36,16 +36,59 @@ const usage = `usage: keyhole-release <command>
                              make a passwordless key (tests only; FILE 0600)
 `
 
+// exit is os.Exit; the tests replace it to run main itself.
+var exit = os.Exit
+
 func main() {
-	err := run(os.Args[1:], os.Stdin, os.Stdout)
+	if code := exitCode(run(os.Args[1:], os.Stdin, os.Stdout), os.Stderr); code != 0 {
+		exit(code)
+	}
+}
+
+// exitCode reports err on stderr and is the process's exit status: 0 for
+// none, 2 for a usage error, 1 for any other.
+func exitCode(err error, stderr io.Writer) int {
 	if err == nil {
-		return
+		return 0
 	}
-	fmt.Fprintln(os.Stderr, "keyhole-release:", err)
+	fmt.Fprintln(stderr, "keyhole-release:", err)
 	if errors.Is(err, release.ErrUsage) {
-		os.Exit(2)
+		return 2
 	}
-	os.Exit(1)
+	return 1
+}
+
+// writeKey writes a new key file. Writing a file just created can fail
+// only by an I/O error, so the tests replace it.
+var writeKey = func(f *os.File, b []byte) error { _, err := f.Write(b); return err }
+
+// closeKey closes it; a close that fails (the data didn't reach the disk)
+// counts as a failed write, and the tests replace it to reach that.
+var closeKey = (*os.File).Close
+
+// createNew creates path, which must not exist, with mode. An existing
+// path (a file, a symlink, dangling or not, or a directory) is refused and
+// left as it is.
+func createNew(path string, mode os.FileMode) (*os.File, error) {
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+}
+
+// fill writes b to f, just made at path by createNew, and closes it. A
+// failed write or close removes the file, and says so if it can't.
+func fill(f *os.File, path string, b []byte) error {
+	if err := errors.Join(writeKey(f, b), closeKey(f)); err != nil {
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
+}
+
+// writeNew creates path (createNew) and writes b to it (fill).
+func writeNew(path string, mode os.FileMode, b []byte) error {
+	f, err := createNew(path, mode)
+	if err != nil {
+		return err
+	}
+	return fill(f, path, b)
 }
 
 func usageErr(format string, a ...any) error {
@@ -98,15 +141,29 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	case "contract-sign":
 		fs := flag.NewFlagSet("contract-sign", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
-		out := fs.String("public-key-out", "", "where the throwaway public key line is written")
+		out := fs.String("public-key-out", "", "where the throwaway public key line is written (must not exist)")
 		if err := fs.Parse(args); err != nil || *out == "" || fs.NArg() == 0 {
 			return usageErr("contract-sign --public-key-out FILE CHECKSUMS...")
 		}
-		pub, err := release.ContractSign(fs.Args())
+		// The public key file is made before anything is signed, so a path
+		// that is taken never leaves checksums signed by a lost key.
+		f, err := createNew(*out, 0o644)
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(*out, []byte(pub+"\n"), 0o644)
+		pub, err := release.ContractSign(fs.Args())
+		if err != nil {
+			return errors.Join(err, f.Close(), os.Remove(*out))
+		}
+		if err := fill(f, *out, []byte(pub+"\n")); err != nil {
+			// The key that signed is gone with its public file, so nothing
+			// could verify these signatures: remove them as well.
+			for _, sum := range fs.Args() {
+				err = errors.Join(err, os.Remove(sum+".minisig"))
+			}
+			return err
+		}
+		return nil
 	case "verify":
 		if len(args) != 3 {
 			return usageErr("verify ROOT PUBLIC-KEY-FILE VERSION")
@@ -126,26 +183,19 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		secretOut := fs.String("secret-out", "", "the secret key file (0600, must not exist)")
-		publicOut := fs.String("public-out", "", "the public key file")
+		publicOut := fs.String("public-out", "", "the public key file (must not exist)")
 		if err := fs.Parse(args); err != nil || *secretOut == "" || *publicOut == "" || fs.NArg() != 0 {
 			return usageErr("keygen --secret-out FILE --public-out FILE")
 		}
-		sk, err := release.GenerateKey()
-		if err != nil {
+		sk := release.GenerateKey()
+		if err := writeNew(*secretOut, 0o600, sk.File()); err != nil {
 			return err
 		}
-		f, err := os.OpenFile(*secretOut, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			return err
+		if err := writeNew(*publicOut, 0o644, []byte(sk.Public().File())); err != nil {
+			// Never leave half a key pair; say so if it can't be removed.
+			return errors.Join(err, os.Remove(*secretOut))
 		}
-		if _, err := f.Write(sk.File()); err != nil {
-			f.Close()
-			return err
-		}
-		if err := f.Close(); err != nil {
-			return err
-		}
-		return os.WriteFile(*publicOut, []byte(sk.Public().File()), 0o644)
+		return nil
 	case "help", "-h", "--help":
 		_, err := io.WriteString(stdout, usage)
 		return err

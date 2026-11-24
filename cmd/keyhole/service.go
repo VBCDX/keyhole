@@ -44,6 +44,11 @@ func serviceCmd(args []string, stdout io.Writer) error {
 // forwardServer is the listener vbcdx-control forwards resolves to: mTLS
 // with its vbcdx:control certificate required, HTTP/2, the resolve route
 // only.
+// serviceStart is the time the forward server counts as its start, for
+// the verifier's IssuedNotBefore floor. The tests replace it, so a check of
+// the replay refusal never depends on how fast the runner is.
+var serviceStart = func() int64 { return time.Now().Unix() }
+
 func forwardServer(ctx context.Context, c config.Service, st *store.Store, log *slog.Logger) (*http.Server, net.Listener, error) {
 	id, err := service.LoadIdentity(c.CertFile, c.KeyFile)
 	if err != nil {
@@ -72,11 +77,8 @@ func forwardServer(ctx context.Context, c config.Service, st *store.Store, log *
 	}
 	// The store types values come from: today the built-in Local store only
 	// (docs/stores.md says how another one is added).
-	stores, err := store.NewStoreTypes(st.LocalType(kek))
-	if err != nil {
-		return nil, nil, err
-	}
-	rv := &server.Resolver{Store: st, Stores: stores, Verifier: assertion.New("keyhole", jwks, ctl.Keys), Log: log, Now: time.Now}
+	stores := mustStoreTypes(store.NewStoreTypes(st.LocalType(kek)))
+	rv := &server.Resolver{Store: st, Stores: stores, Verifier: assertion.New("keyhole", jwks, ctl.Keys, server.StoreReplay(st), assertion.IssuedNotBefore(serviceStart())), Log: log, Now: time.Now}
 	hs := newHTTPServer(c.ListenAddr, rv.Handler())
 	hs.TLSConfig = service.ServerConfig(id, ca)
 	ln, err := net.Listen("tcp", c.ListenAddr)
@@ -84,4 +86,14 @@ func forwardServer(ctx context.Context, c config.Service, st *store.Store, log *
 		return nil, nil, err
 	}
 	return hs, tls.NewListener(ln, hs.TLSConfig), nil
+}
+
+// mustStoreTypes is the built-in store types, or a panic at start if they
+// were ever made invalid (a type with an empty or a repeated kind): a
+// Resolver without them would fail every resolve, opaquely.
+func mustStoreTypes(t *store.StoreTypes, err error) *store.StoreTypes {
+	if err != nil {
+		panic(fmt.Errorf("keyhole: the built-in store types: %w", err))
+	}
+	return t
 }

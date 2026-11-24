@@ -1,0 +1,3 @@
+# First-party names, and the files that may hold them. Format: name<TAB>text, file<TAB>path.
+# A name in any other non-test file fails the general-use gate: a first-party tool reaches
+# the installer the way a third party's does, through a declaration.

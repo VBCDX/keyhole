@@ -74,10 +74,7 @@ func TestSeedDemoLoadsOnceAndIsIdempotent(t *testing.T) {
 	storetest.Run(t, func(t *testing.T, b storetest.Backend) {
 		ctx := context.Background()
 		st := storetest.Open(t, b)
-		f, err := store.DemoFixture()
-		if err != nil {
-			t.Fatal(err)
-		}
+		f := store.DemoFixture()
 		want := 0
 		for _, tb := range f.Tables {
 			want += len(tb.Rows)
@@ -152,10 +149,7 @@ func TestSeedDemoTimesAreRelativeToLoad(t *testing.T) {
 // values, and every digest, token or secret reference an obvious
 // placeholder.
 func TestDemoFixtureHoldsNoSecrets(t *testing.T) {
-	f, err := store.DemoFixture()
-	if err != nil {
-		t.Fatal(err)
-	}
+	f := store.DemoFixture()
 	for _, tb := range f.Tables {
 		switch tb.Table {
 		case "identities", "local_key_values", "mfa_factors", "issuer_keys":

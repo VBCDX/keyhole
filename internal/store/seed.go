@@ -40,13 +40,17 @@ type FixtureTable struct {
 	Rows  []map[string]any `json:"rows"`
 }
 
-// DemoFixture returns the embedded demo data.
-func DemoFixture() (Fixture, error) {
-	f, err := ParseFixture(bytes.NewReader(demoFixture))
+// DemoFixture returns a fresh copy of the embedded demo data. The data is
+// part of the build: one that doesn't parse is a build defect, and stops
+// the program (and fails every test that seeds) rather than a seed.
+func DemoFixture() Fixture { return mustParseFixture(demoFixture) }
+
+func mustParseFixture(b []byte) Fixture {
+	f, err := ParseFixture(bytes.NewReader(b))
 	if err != nil {
-		return Fixture{}, fmt.Errorf("store: demo fixture: %w", err)
+		panic(fmt.Errorf("store: demo fixture: %w", err))
 	}
-	return f, nil
+	return f
 }
 
 // ParseFixture decodes a fixture, refusing unknown fields.
@@ -63,11 +67,7 @@ func ParseFixture(r io.Reader) (Fixture, error) {
 
 // SeedDemo loads the demo fixture. See LoadFixture.
 func (s *Store) SeedDemo(ctx context.Context, now time.Time) (int64, error) {
-	f, err := DemoFixture()
-	if err != nil {
-		return 0, err
-	}
-	return s.LoadFixture(ctx, f, now)
+	return s.LoadFixture(ctx, DemoFixture(), now)
 }
 
 // LoadFixture inserts every row of f in one transaction and returns how
@@ -82,10 +82,11 @@ func (s *Store) LoadFixture(ctx context.Context, f Fixture, now time.Time) (int6
 				return fmt.Errorf("store: fixture table name %q", t.Table)
 			}
 			for i, row := range t.Rows {
-				// A tool version's privateAllow is checked
-				// here, so a bad entry fails the load, not a later call.
+				// A tool version is checked here, as `tools create`
+				// checks one, so a definition a sidecar would refuse fails
+				// the load, not a later call.
 				if t.Table == "tool_versions" {
-					if err := checkSnapshotPrivateAllow(row["snapshot"]); err != nil {
+					if err := checkSnapshot(row["snapshot"]); err != nil {
 						return fmt.Errorf("store: fixture %s row %d: %w", t.Table, i, err)
 					}
 				}

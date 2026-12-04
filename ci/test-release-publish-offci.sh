@@ -94,7 +94,7 @@ newrepo() {
     git config user.name release-test
     git config commit.gpgsign false
     mkdir -p ci release
-    cp "$repo/ci/release-tag.sh" "$repo/ci/release-publish-offci.sh" ci/
+    cp "$repo/ci/release-tag.sh" "$repo/ci/release-publish-offci.sh" "$repo/ci/release-assert-package.sh" ci/
     chmod 0755 ci/*.sh
     printf 'untrusted comment: test key\nRWTESTPUBLICKEY\n' > release/minisign.pub
     printf '**/dist/*\n/npm/\n' > .gitignore
@@ -120,7 +120,7 @@ mktree() {
   for plat in keyhole-linux-x64-gnu keyhole-linux-x64-musl; do
     mkdir -p "$tmp/stage/$plat/package/bin"
     cp "$tmp/repo/dist/keyhole" "$tmp/stage/$plat/package/bin/keyhole"
-    printf '{"name":"@vbcdx/%s","version":"%s"}\n' "$plat" "$v" > "$tmp/stage/$plat/package/package.json"
+    printf '{"name":"@vbcdx/%s","version":"%s","files":["bin/"]}\n' "$plat" "$v" > "$tmp/stage/$plat/package/package.json"
     tar -C "$tmp/stage/$plat" -czf "$work/npm/$plat-$v.tgz" package
   done
   printf '{"schema":1,"package":"@vbcdx/keyhole","version":"%s","files":{"@vbcdx/keyhole-linux-x64-gnu/bin/keyhole":"%s","@vbcdx/keyhole-linux-x64-musl/bin/keyhole":"%s"}}\n' \
@@ -128,7 +128,9 @@ mktree() {
   printf 'untrusted comment: signature from the vbcdx release key\nRWTESTSIG\n' > "$work/npm/checksums.json.minisig"
   mkdir -p "$tmp/stage/meta/package"
   cp "$work/npm/checksums.json" "$work/npm/checksums.json.minisig" "$tmp/stage/meta/package/"
-  printf '{"name":"@vbcdx/keyhole","version":"%s"}\n' "$v" > "$tmp/stage/meta/package/package.json"
+  printf '# @vbcdx/keyhole\n\nthe package README the tree declares\n' > "$tmp/stage/meta/package/README.md"
+  printf '{"name":"@vbcdx/keyhole","version":"%s","files":["checksums.json","checksums.json.minisig","README.md"],"optionalDependencies":{"@vbcdx/keyhole-linux-x64-gnu":"%s","@vbcdx/keyhole-linux-x64-musl":"%s"}}\n' \
+    "$v" "$v" "$v" > "$tmp/stage/meta/package/package.json"
   tar -C "$tmp/stage/meta" -czf "$work/npm/keyhole-$v.tgz" package
   : > "$log"
   rm -f "$tmp/FAIL_VERIFY" "$tmp/ALTER_INTEGRITY" "$tmp/npmrc-seen"
@@ -189,6 +191,53 @@ PY
   tar -C "$dir" -czf "$tgz" package
 }
 
+# repack_manifest TGZ JSON: repack the .tgz with package.json replaced by JSON and, when
+# that manifest admits x.js through its `files`, x.js added beside it, so the tarball is a
+# valid, self-consistent package whose only fault is the field the tree does not declare.
+repack_manifest() {
+  local tgz=$1 json=$2 dir=$tmp/repack
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  tar -C "$dir" -xzf "$tgz"
+  printf '%s\n' "$json" > "$dir/package/package.json"
+  case $json in
+    *x.js*) printf 'process.exit(0)\n' > "$dir/package/x.js";;
+  esac
+  tar -C "$dir" -czf "$tgz" package
+}
+
+# add_member TGZ MEMBER: repack with one more member, the manifest unchanged.
+add_member() {
+  local tgz=$1 member=$2 dir=$tmp/add-member
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  tar -C "$dir" -xzf "$tgz"
+  mkdir -p "$(dirname "$dir/$member")"
+  printf 'not part of the tree\n' > "$dir/$member"
+  tar -C "$dir" -czf "$tgz" package
+}
+
+# drop_member TGZ MEMBER: repack without one declared member, the manifest unchanged.
+drop_member() {
+  local tgz=$1 member=$2 dir=$tmp/drop-member
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  tar -C "$dir" -xzf "$tgz"
+  rm -f "$dir/$member"
+  tar -C "$dir" -czf "$tgz" package
+}
+
+# meta_manifest EXTRA: the meta package.json the tree declares, with EXTRA appended (a JSON
+# member and its leading comma), so a test changes exactly one field.
+meta_manifest() {
+  printf '{"name":"@vbcdx/keyhole","version":"1.2.3","files":["checksums.json","checksums.json.minisig","README.md"],"optionalDependencies":{"@vbcdx/keyhole-linux-x64-gnu":"1.2.3","@vbcdx/keyhole-linux-x64-musl":"1.2.3"}%s}\n' "$1"
+}
+# platform_manifest EXTRA: the platform package.json the tree declares, with EXTRA appended,
+# so a dependency-field test changes exactly one field.
+platform_manifest() {
+  printf '{"name":"@vbcdx/keyhole-linux-x64-gnu","version":"1.2.3","files":["bin/"]%s}\n' "$1"
+}
+
 # --- the happy path --------------------------------------------------------------------------
 newrepo; mktree
 if pub "$REG" "$TOKEN"; then ok "a signed pre-packed tree is published"; else bad "publish: $(tail -n 1 "$tmp/err.txt")"; fi
@@ -203,6 +252,11 @@ done
 order=$(grep '^npm publish' "$log" | cut -d' ' -f3 | xargs -n1 basename | tr '\n' ' ')
 [ "$order" = "keyhole-linux-x64-gnu-1.2.3.tgz keyhole-linux-x64-musl-1.2.3.tgz keyhole-1.2.3.tgz " ] \
   && ok "the platform packages go first, the meta package last" || bad "order: $order"
+# The control for the manifest and member checks: the tree the pack step writes passes them,
+# so a refusal below is the mutation and not the check refusing everything.
+[ "$(grep -c '^release-assert-package: ' "$tmp/out.txt")" = 3 ] \
+  && ok "the unmodified tree passes the member and manifest check, for each of the three packages" \
+  || bad "member check runs on the control tree: $(grep -c '^release-assert-package: ' "$tmp/out.txt")"
 [ "$(grep -c '^npm view ' "$log")" = 3 ] && ok "every package's dist.integrity is read back" || bad "views: $(grep '^npm view' "$log")"
 for p in @vbcdx/keyhole-linux-x64-gnu @vbcdx/keyhole-linux-x64-musl @vbcdx/keyhole; do
   grep -q "^npm view $p@1.2.3 dist.integrity" "$log" || bad "no dist.integrity read for $p"
@@ -291,8 +345,185 @@ newrepo; mktree; mutate_meta checksums.json
 refuses "a meta packed with another checksums.json" "does not carry the tree's signed checksums.json" pub "$REG" "$TOKEN"
 newrepo; mktree; mutate_meta checksums.json.minisig
 refuses "a meta whose checksums.json.minisig is another signature" "does not carry the tree's checksums.json.minisig" pub "$REG" "$TOKEN"
+# A dropped member is the declared-member refusal, which runs before the checksums compare.
 newrepo; mktree; mutate_meta checksums.json.minisig rm
-refuses "a meta with no checksums.json.minisig" "does not carry checksums.json.minisig" pub "$REG" "$TOKEN"
+refuses "a meta with no checksums.json.minisig" "the declared member checksums.json.minisig is missing" pub "$REG" "$TOKEN"
+
+# --- the install-time-execution path: manifests and packed member lists ------------------------
+# A platform tarball whose package.json carries postinstall, with a `files` entry that admits
+# the added script and x.js in the tarball beside it: a valid, self-consistent package. The
+# refusal is the field, it names the package, and no npm call is made.
+newrepo; mktree
+repack_manifest "$work/npm/keyhole-linux-x64-gnu-1.2.3.tgz" \
+  '{"name":"@vbcdx/keyhole-linux-x64-gnu","version":"1.2.3","files":["bin/","x.js"],"scripts":{"postinstall":"node x.js"}}'
+refuses "a platform manifest carrying postinstall" "package.json carries scripts" pub "$REG" "$TOKEN"
+grep -q '@vbcdx/keyhole-linux-x64-gnu: package.json carries scripts' "$tmp/err.txt" \
+  && ok "the postinstall refusal names the package and the field" || bad "postinstall refusal: $(cat "$tmp/err.txt")"
+
+# directories.bin is npm's other way to declare an executable. The manifest is an allow-list of
+# the keys the packer writes, so a key it does not write is refused however it is spelled, and
+# `bin` is not even needed for it.
+newrepo; mktree
+repack_manifest "$work/npm/keyhole-linux-x64-gnu-1.2.3.tgz" "$(platform_manifest ',"directories":{"bin":"bin"}')"
+refuses "a platform manifest carrying directories" "package.json carries directories" pub "$REG" "$TOKEN"
+grep -q '@vbcdx/keyhole-linux-x64-gnu: package.json carries directories' "$tmp/err.txt" \
+  && ok "the directories refusal names the package and the field" || bad "directories refusal: $(cat "$tmp/err.txt")"
+newrepo; mktree
+repack_manifest "$work/npm/keyhole-linux-x64-gnu-1.2.3.tgz" \
+  '{"name":"@vbcdx/keyhole-linux-x64-gnu","version":"1.2.3","files":["bin/"],"bin":{"keyhole":"bin/keyhole"}}'
+refuses "a platform manifest carrying bin" "package.json carries bin" pub "$REG" "$TOKEN"
+# A platform package carries no dependency field at all: the meta's optionalDependencies
+# are the only way the binaries arrive, and a platform one would resolve a dependency (and
+# run its install scripts) at the consumer's install.
+for field in dependencies optionalDependencies peerDependencies; do
+  newrepo; mktree
+  repack_manifest "$work/npm/keyhole-linux-x64-gnu-1.2.3.tgz" "$(platform_manifest ",\"$field\":{\"x\":\"1.0.0\"}")"
+  refuses "a platform manifest carrying $field" "package.json carries $field" pub "$REG" "$TOKEN"
+  grep -q "@vbcdx/keyhole-linux-x64-gnu: package.json carries $field" "$tmp/err.txt" \
+    && ok "the platform $field refusal names the package and the field" || bad "platform $field refusal: $(cat "$tmp/err.txt")"
+done
+for field in scripts bin peerDependencies; do
+  case $field in
+    scripts) val='{"postinstall":"node x.js"}';;
+    bin) val='{"keyhole":"keyhole"}';;
+    *) val='{"x":"1.0.0"}';;
+  esac
+  newrepo; mktree
+  repack_manifest "$work/npm/keyhole-1.2.3.tgz" "$(meta_manifest ",\"$field\":$val")"
+  refuses "a meta manifest carrying $field" "package.json carries $field" pub "$REG" "$TOKEN"
+  grep -q "@vbcdx/keyhole: package.json carries $field" "$tmp/err.txt" \
+    && ok "the meta $field refusal names the package and the field" || bad "meta $field refusal: $(cat "$tmp/err.txt")"
+done
+# A dependency is the same install-time execution path as a script, one hop away, and the tree
+# declares none on the meta: refused by name here too, with no npm call.
+newrepo; mktree
+repack_manifest "$work/npm/keyhole-1.2.3.tgz" "$(meta_manifest ',"dependencies":{"x":"1.0.0"}')"
+refuses "a meta manifest carrying dependencies" "package.json carries dependencies" pub "$REG" "$TOKEN"
+grep -q '@vbcdx/keyhole: package.json carries dependencies' "$tmp/err.txt" \
+  && ok "the meta dependencies refusal names the package and the field" || bad "meta dependencies refusal: $(cat "$tmp/err.txt")"
+
+# An extra member with the manifest unchanged: named by the refusal, and no npm call.
+newrepo; mktree
+add_member "$work/npm/keyhole-linux-x64-gnu-1.2.3.tgz" package/x.js
+refuses "an extra member with an unchanged manifest" "x.js is not in the declared set" pub "$REG" "$TOKEN"
+grep -q '@vbcdx/keyhole-linux-x64-gnu: x.js is not in the declared set' "$tmp/err.txt" \
+  && ok "the extra-member refusal names the package and the member" || bad "extra member: $(cat "$tmp/err.txt")"
+newrepo; mktree
+add_member "$work/npm/keyhole-1.2.3.tgz" package/checksums.json.asc
+refuses "an extra member in the meta package" "checksums.json.asc is not in the declared set" pub "$REG" "$TOKEN"
+
+# A member named like a declared one plus a trailing space is another file. The name is not
+# trimmed into the declared set: npm extracts the names it is given, so `bin/keyhole ` is not
+# bin/keyhole and must never compare equal to it.
+newrepo; mktree
+add_member "$work/npm/keyhole-linux-x64-gnu-1.2.3.tgz" "package/bin/keyhole "
+refuses "a member whose name has a trailing space" "is not one the tree writes" pub "$REG" "$TOKEN"
+grep -q '@vbcdx/keyhole-linux-x64-gnu: the member name' "$tmp/err.txt" \
+  && ok "the member-name refusal names the package and the name" || bad "member name: $(cat "$tmp/err.txt")"
+
+# The meta package's member set is declared, README.md included: the package page's text is a
+# member like the signed files, so a meta packed without it is refused by name and nothing is
+# published. (The extra-member case above is the other direction: undeclared files still fail.)
+newrepo; mktree
+drop_member "$work/npm/keyhole-1.2.3.tgz" package/README.md
+refuses "a meta tarball with no README.md" "the declared member README.md is missing" pub "$REG" "$TOKEN"
+
+# A declared member that is missing is refused too, by name.
+newrepo; mktree
+drop_member "$work/npm/keyhole-linux-x64-musl-1.2.3.tgz" package/bin/keyhole
+refuses "a tarball missing a declared member" "the declared member bin/keyhole is missing" pub "$REG" "$TOKEN"
+
+# The helper's own refusals, called directly: a manifest that names no package, one that is
+# not JSON, one that is not an object, a meta with no platform list, and npm's output without
+# a files array are each refused rather than read as an empty package.
+assert_refuses() {
+  local name=$1 want=$2
+  shift 2
+  if "$@" > /dev/null 2> "$tmp/err.txt"; then bad "$name: it passed"; else
+    grep -q -- "$want" "$tmp/err.txt" && ok "the helper refuses $name" \
+      || bad "$name: $(tail -n 1 "$tmp/err.txt")"
+  fi
+}
+newrepo; mktree
+printf 'package/package.json\n' > "$tmp/assert-members"
+printf '{}\n' > "$tmp/assert-empty.json"
+assert_refuses "a manifest that names no package" 'names no package' \
+  "$repo/ci/release-assert-package.sh" --kind platform --version 1.2.3 \
+  --manifest "$tmp/assert-empty.json" --members "$tmp/assert-members" --form tar
+printf 'not json\n' > "$tmp/assert-bad.json"
+assert_refuses "a manifest that is not JSON" 'is not readable JSON' \
+  "$repo/ci/release-assert-package.sh" --kind platform --version 1.2.3 \
+  --manifest "$tmp/assert-bad.json" --members "$tmp/assert-members" --form tar
+printf '[]\n' > "$tmp/assert-list.json"
+assert_refuses "a manifest that is not an object" 'is not a package.json' \
+  "$repo/ci/release-assert-package.sh" --kind platform --version 1.2.3 \
+  --manifest "$tmp/assert-list.json" --members "$tmp/assert-members" --form tar
+printf '{"name":"@vbcdx/keyhole","version":"1.2.3"}\n' > "$tmp/assert-meta.json"
+: > "$tmp/assert-no-platforms"
+assert_refuses "a meta whose platform list is empty" 'lists no platform package' \
+  "$repo/ci/release-assert-package.sh" --kind meta --version 1.2.3 \
+  --manifest "$tmp/assert-meta.json" --members "$tmp/assert-members" --form tar \
+  --platforms "$tmp/assert-no-platforms"
+printf '{"name":"@vbcdx/keyhole-linux-x64-gnu","version":"1.2.3","files":["bin/"]}\n' > "$tmp/assert-plat.json"
+printf '[{"name":"x","version":"1.2.3","files":"nope"}]\n' > "$tmp/assert-npm.json"
+assert_refuses "an npm files field that is not a list" 'printed no files array' \
+  "$repo/ci/release-assert-package.sh" --kind platform --version 1.2.3 \
+  --manifest "$tmp/assert-plat.json" --members "$tmp/assert-npm.json" --form npm
+# A member list written with ./ prefixes is the same set: tar and npm disagree on that, the
+# helper normalizes both to the paths the tree declares.
+printf './package/\n./package/package.json\n./package/bin/keyhole\n' > "$tmp/assert-dot-members"
+if out=$("$repo/ci/release-assert-package.sh" --kind platform --version 1.2.3 \
+    --manifest "$tmp/assert-plat.json" --members "$tmp/assert-dot-members" --form tar 2>&1); then
+  case $out in *'manifest and members are the declared set'*) ok "a ./ member list is the declared set";;
+    *) bad "dot members: $out";; esac
+else bad "dot members: $out"; fi
+# A member name that is not already canonical is refused, not repaired: a doubled separator or
+# a "." / ".." segment is a different path from the declared one, and npm extracts what it is
+# given.
+printf 'package/package.json\npackage/bin//keyhole\n' > "$tmp/assert-double-members"
+assert_refuses "a member name with a doubled separator" 'is not one the tree writes' \
+  "$repo/ci/release-assert-package.sh" --kind platform --version 1.2.3 \
+  --manifest "$tmp/assert-plat.json" --members "$tmp/assert-double-members" --form tar
+printf 'package/package.json\npackage/bin/../bin/keyhole\n' > "$tmp/assert-dotdot-members"
+assert_refuses "a member name with a .. segment" 'is not one the tree writes' \
+  "$repo/ci/release-assert-package.sh" --kind platform --version 1.2.3 \
+  --manifest "$tmp/assert-plat.json" --members "$tmp/assert-dotdot-members" --form tar
+# The invocation itself: an unknown kind or form, a missing members file, or a meta with no
+# platform list is a usage error rather than a check that passes.
+assert_usage() {
+  local name=$1 rc=0
+  shift
+  "$@" > /dev/null 2> "$tmp/err.txt" || rc=$?
+  if [ "$rc" = 0 ]; then bad "$name: it passed"
+  elif [ "$rc" = 2 ] && grep -q '^usage: ' "$tmp/err.txt"; then ok "the helper refuses $name (exit 2)"
+  else bad "$name: exit $rc, $(tail -n 1 "$tmp/err.txt")"; fi
+}
+assert_usage "an unknown --kind" "$repo/ci/release-assert-package.sh" --kind other --version 1.2.3 \
+  --manifest "$tmp/assert-plat.json" --members "$tmp/assert-members" --form tar
+assert_usage "an unknown --form" "$repo/ci/release-assert-package.sh" --kind platform --version 1.2.3 \
+  --manifest "$tmp/assert-plat.json" --members "$tmp/assert-members" --form xml
+assert_usage "a members file that does not exist" "$repo/ci/release-assert-package.sh" --kind platform \
+  --version 1.2.3 --manifest "$tmp/assert-plat.json" --members "$tmp/assert-absent" --form tar
+assert_usage "a meta with no --platforms" "$repo/ci/release-assert-package.sh" --kind meta \
+  --version 1.2.3 --manifest "$tmp/assert-meta.json" --members "$tmp/assert-members" --form tar
+
+# The meta package's pins are exactly the platform packages checksums.json lists, at this version.
+newrepo; mktree
+repack_manifest "$work/npm/keyhole-1.2.3.tgz" \
+  '{"name":"@vbcdx/keyhole","version":"1.2.3","files":["checksums.json","checksums.json.minisig","README.md"],"optionalDependencies":{"@vbcdx/keyhole-linux-x64-gnu":"9.9.9","@vbcdx/keyhole-linux-x64-musl":"1.2.3"}}'
+refuses "a meta pin to another version" "optionalDependencies pins @vbcdx/keyhole-linux-x64-gnu to 9.9.9, want 1.2.3" pub "$REG" "$TOKEN"
+newrepo; mktree
+repack_manifest "$work/npm/keyhole-1.2.3.tgz" \
+  '{"name":"@vbcdx/keyhole","version":"1.2.3","files":["checksums.json","checksums.json.minisig","README.md"],"optionalDependencies":{"@vbcdx/keyhole-linux-x64-gnu":"1.2.3","@vbcdx/keyhole-linux-x64-musl":"1.2.3","@vbcdx/keyhole-other":"1.2.3"}}'
+refuses "a meta pin to a package checksums.json does not list" "optionalDependencies names @vbcdx/keyhole-other, which checksums.json does not list" pub "$REG" "$TOKEN"
+newrepo; mktree
+repack_manifest "$work/npm/keyhole-1.2.3.tgz" \
+  '{"name":"@vbcdx/keyhole","version":"1.2.3","files":["checksums.json","checksums.json.minisig","README.md"],"optionalDependencies":{"@vbcdx/keyhole-linux-x64-gnu":"1.2.3"}}'
+refuses "a meta that pins only one platform package" "optionalDependencies does not name @vbcdx/keyhole-linux-x64-musl" pub "$REG" "$TOKEN"
+newrepo; mktree
+repack_manifest "$work/npm/keyhole-1.2.3.tgz" \
+  '{"name":"@vbcdx/keyhole","version":"1.2.3","files":["checksums.json","checksums.json.minisig","README.md"]}'
+refuses "a meta with no optionalDependencies" "package.json carries no optionalDependencies" pub "$REG" "$TOKEN"
 
 newrepo; mktree; refuses "a cleartext registry" "must be an https URL ending in /" pub "http://forge.example/npm/" "$TOKEN"
 newrepo; mktree; refuses "a registry URL with no trailing /" "must be an https URL ending in /" pub "https://forge.example/npm" "$TOKEN"

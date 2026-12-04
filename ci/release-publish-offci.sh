@@ -67,6 +67,8 @@ meta=
 platforms=()
 platform_names=()
 declare -A tgz_of
+declare -A manifest_of
+manifests=0
 for tgz in "${tgzs[@]}"; do
   base=$(basename "$tgz")
   tar -xzOf "$tgz" package/package.json > "$conf/package.json" 2> "$conf/tar.err" \
@@ -82,6 +84,9 @@ for tgz in "${tgzs[@]}"; do
     *) fail "$base is $name, not a @vbcdx/keyhole package";;
   esac
   tgz_of["$name"]=$tgz
+  manifest_of["$tgz"]=$conf/manifest.$manifests.json
+  cp "$conf/package.json" "${manifest_of[$tgz]}"
+  manifests=$((manifests + 1))
 done
 [ -n "$meta" ] || fail "the tree has no @vbcdx/keyhole meta package"
 
@@ -97,6 +102,22 @@ mapfile -t expected < "$start"
 found=$(printf '%s\n' "${platform_names[@]}" | sort)
 [ "$found" = "$(printf '%s\n' "${expected[@]}" | sort)" ] \
   || fail "the tree's platform packages are $(echo "$found"), checksums.json names $(echo "${expected[*]}")"
+
+# Before any digest is taken or registry named: each .tgz's member list is exactly the
+# files the tree declares, and its package.json carries no field that runs code at a
+# consumer's install time. A tarball published verbatim is what npm installs, so a
+# manifest with `scripts` or `bin`, or a member the tree never declared, is refused here.
+# The same check runs on the CI path; both share ci/release-assert-package.sh.
+for tgz in "${tgzs[@]}"; do
+  base=$(basename "$tgz")
+  tar -tzf "$tgz" > "$conf/members"
+  kind=platform
+  if [ "$tgz" = "$meta" ]; then kind=meta; fi
+  ci/release-assert-package.sh --kind "$kind" --version "$version" \
+    --manifest "${manifest_of[$tgz]}" --members "$conf/members" --form tar \
+    --platforms "$start" \
+    || fail "$base is not the package the tree declares"
+done
 
 # Each platform .tgz must carry the binary dist/SHA256SUMS was written for: the pack
 # step checked the tree against that file, so this ties the .tgz back to this build.

@@ -22,13 +22,41 @@ echo \"keyhole-release-env key=\${MINISIGN_SECRET_KEY:+present}\" >> '$log'
 shift 3; for f in \"\$@\"; do echo sig > \"\$f.minisig\"; done"
 fake node "echo \"node \$*\" >> '$log'
 [ -e '$tmp/FAIL_VERIFY' ] && { echo 'node: the verifier refused the tree' >&2; exit 1; }
+[ \"\$(cat \"\$2/@vbcdx/keyhole/checksums.json.minisig\")\" = sig ] || { echo 'node: the signature does not verify under release/minisign.pub' >&2; exit 1; }
 exit 0"
 # npm publish: records its argv and the userconfig it was given, and resolves the registry a scoped
 # package goes to the way npm does: `--@vbcdx:registry=` on the command line, then a project .npmrc
 # in the working directory, then the userconfig's `@vbcdx:registry`, and only then `--registry`. It
 # records that registry and which token variable the userconfig's auth line for it names. A
 # registry named in FAIL_REGISTRY fails its publish.
+# npm pack --dry-run --json: prints the JSON npm 10 prints for the package directory, listing
+# package.json plus everything the manifest's `files` admits, and nothing else; NO_FILES makes it
+# print an entry with no `files` array, which the publish path must refuse rather than trust.
 npm_body=$(cat <<'EOF'
+if [ "${1:-}" = pack ]; then
+  printf 'npm-pack %s\n' "${@: -1}" >> '@LOG@'
+  if [ -e '@TMP@/NO_FILES' ]; then
+    printf '[{"name":"no-files","version":"0.0.0"}]\n'
+    exit 0
+  fi
+  python3 - "${@: -1}" <<'PY'
+import json, os, sys
+d = sys.argv[1].rstrip("/")
+m = json.load(open(os.path.join(d, "package.json")))
+paths = {"package.json"}
+for entry in m.get("files", []):
+    p = os.path.join(d, entry)
+    if entry.endswith("/") and os.path.isdir(p):
+        for root, _, names in os.walk(p):
+            for n in names:
+                paths.add(os.path.relpath(os.path.join(root, n), d))
+    elif os.path.isfile(p):
+        paths.add(entry)
+print(json.dumps([{"name": m.get("name"), "version": m.get("version"),
+                   "files": [{"path": p} for p in sorted(paths)]}]))
+PY
+  exit 0
+fi
 echo "npm $*" >> '@LOG@'
 args=("$@") uc= cli= reg=
 for ((i = 0; i < ${#args[@]}; i++)); do
@@ -61,17 +89,31 @@ kind=secret
 KEY=$'untrusted comment: minisign encrypted '"$kind"$' key\n'"SECRET""-KEY-LINE-CANARY"
 TOKEN=$(printf '%s-%s' TOKEN "CANARY-0123456789")
 work=$tmp/work
+# The tree keyhole-release pack writes: one binary per platform package, a manifest that
+# declares exactly its members, and the meta package's two signed files and its pins.
 setup() {
+  local v=${1:-1.2.3}
   rm -rf "$work"
-  mkdir -p "$work/release" "$work/npm/@vbcdx/keyhole" "$work/npm/@vbcdx/keyhole-linux-x64-gnu" "$work/npm/@vbcdx/keyhole-linux-x64-musl"
+  mkdir -p "$work/release" "$work/npm/@vbcdx/keyhole" \
+    "$work/npm/@vbcdx/keyhole-linux-x64-gnu/bin" "$work/npm/@vbcdx/keyhole-linux-x64-musl/bin"
   printf 'untrusted comment: test key\nRWTESTPUBLICKEY\n' > "$work/release/minisign.pub"
-  for d in keyhole keyhole-linux-x64-gnu keyhole-linux-x64-musl; do
-    printf '{"name":"@vbcdx/%s","version":"%s"}\n' "$d" "${1:-1.2.3}" > "$work/npm/@vbcdx/$d/package.json"
+  for p in linux-x64-gnu linux-x64-musl; do
+    printf 'keyhole binary for %s\n' "$p" > "$work/npm/@vbcdx/keyhole-$p/bin/keyhole"
+    printf '{"name":"@vbcdx/keyhole-%s","version":"%s","files":["bin/"]}\n' "$p" "$v" \
+      > "$work/npm/@vbcdx/keyhole-$p/package.json"
   done
-  echo '{}' > "$work/npm/checksums.json"
-  echo '{}' > "$work/npm/@vbcdx/keyhole/checksums.json"
+  printf '{"schema":1,"package":"@vbcdx/keyhole","version":"%s","files":{"@vbcdx/keyhole-linux-x64-gnu/bin/keyhole":"aa","@vbcdx/keyhole-linux-x64-musl/bin/keyhole":"bb"}}\n' "$v" \
+    > "$work/npm/checksums.json"
+  cp "$work/npm/checksums.json" "$work/npm/@vbcdx/keyhole/checksums.json"
+  # No checksums.json.minisig here: setup() builds the unsigned tree it always did, and `sign`
+  # writes the signature. A placeholder in setup() would make the "nothing is published
+  # unsigned" case pass its -s guard and test nothing.
+  printf '{"name":"@vbcdx/keyhole","version":"%s","files":["checksums.json","checksums.json.minisig","README.md"],"optionalDependencies":{"@vbcdx/keyhole-linux-x64-gnu":"%s","@vbcdx/keyhole-linux-x64-musl":"%s"}}\n' "$v" "$v" "$v" \
+    > "$work/npm/@vbcdx/keyhole/package.json"
+  # The package page's text: a declared member of the meta package, written by the packer.
+  printf '# @vbcdx/keyhole\n\nthe package README the tree declares\n' > "$work/npm/@vbcdx/keyhole/README.md"
   : > "$log"
-  rm -f "$tmp/keyhole-release-stdin" "$tmp/npmrc-seen" "$tmp/XFAIL" "$tmp/FAIL_REGISTRY" "$tmp/FAIL_VERIFY"
+  rm -f "$tmp/keyhole-release-stdin" "$tmp/npmrc-seen" "$tmp/XFAIL" "$tmp/FAIL_REGISTRY" "$tmp/FAIL_VERIFY" "$tmp/NO_FILES"
 }
 # run SCRIPT [VAR=value …] -- ARGS…: one run as a v* tag push (override with EVENT/REF), in the
 # scratch tree, with only the given extra variables; stderr goes to err.txt.
@@ -147,6 +189,10 @@ grep -q '^release-ci-publish: NPM_TEST_REGISTRY is not set, so the test registry
   && ok "with no test registry set, it says so and publishes to Forgejo only" || bad "no test registry: $(cat "$tmp/out.txt")"
 [ "$(grep -n -m1 '^npm publish' "$log" | cut -d: -f1)" -gt "$(grep -n '^node ' "$log" | tail -n 1 | cut -d: -f1)" ] \
   && ok "the tree is verified before the first publish" || bad "the verifier runs after the first publish"
+[ "$(grep -c '^npm-pack ' "$log")" = 3 ] \
+  && [ "$(grep -n '^npm-pack ' "$log" | tail -n 1 | cut -d: -f1)" -lt "$(grep -n -m1 '^npm publish' "$log" | cut -d: -f1)" ] \
+  && ok "npm's packed member list is read for all three packages before the first publish" \
+  || bad "member check order: $(grep -n -e '^npm-pack ' -e '^npm publish' "$log" | tr '\n' ' ')"
 
 # The test registry: the same packages, after Forgejo's, with its own token's variable.
 treg=https://npm.test.example/
@@ -192,6 +238,7 @@ refuses_publish() {
   if grep -q '^npm ' "$log"; then bad "$name: npm ran"; return; fi
   grep -q -- "$want" "$tmp/err.txt" && ok "publish refuses $name" || bad "publish refuses $name: $(tail -n 1 "$tmp/err.txt")"
 }
+
 setup; sign; : > "$log"; EVENT=pull_request refuses_publish "a pull request" "only a v\* tag push is published" publish
 setup; sign; : > "$log"; REF=refs/heads/main refuses_publish "a push to main" "only a v\* tag push is published" publish
 setup; sign; : > "$log"; PTOKEN= refuses_publish "an empty token secret" "NPM_PUBLISH_TOKEN secret is empty" publish
@@ -203,9 +250,16 @@ setup; sign; : > "$log"; OWNER='a@b' refuses_publish "an owner with @" "GITHUB_R
 setup; sign; : > "$log"; OWNER='-bad' refuses_publish "an owner with a leading -" "GITHUB_REPOSITORY_OWNER must not start with '-'" publish
 setup; sign; : > "$log"; OWNER='.bad' refuses_publish "an owner with a leading ." "GITHUB_REPOSITORY_OWNER must not start with '.'" publish
 setup; sign; : > "$log"; OWNER='_bad' refuses_publish "an owner with a leading _" "GITHUB_REPOSITORY_OWNER must start with a letter or digit" publish
+# The signature pair, pinned as two separate cases: (a) no checksums.json.minisig at all is
+# refused by the presence check before any verifier runs; (b) a signature file that exists but
+# is not the one this run wrote is refused by the verifier. (b) writes its placeholder in the
+# case itself, never in setup(), so neither half can be disarmed by a shared fixture.
 setup; refuses_publish "an unsigned tree" "the tree is not signed" publish
-setup; sign; : > "$log"; touch "$tmp/FAIL_VERIFY"
-refuses_publish "a tree the verifier rejects" "does not verify under release/minisign.pub" publish
+setup; sign
+printf 'untrusted comment: signature from another signing run\nOTHER-SIG\n' \
+  > "$work/npm/@vbcdx/keyhole/checksums.json.minisig"
+: > "$log"
+refuses_publish "a signature that does not verify" "does not verify under release/minisign.pub" publish
 setup; sign; : > "$log"; rm "$work/release/minisign.pub"
 refuses_publish "a tree with no pinned public key" "release/minisign.pub is missing" publish
 setup; sign; : > "$log"; TREG=$treg TTOKEN= refuses_publish "a test registry with an empty token" "NPM_TEST_REGISTRY_TOKEN secret is empty" publish
@@ -220,6 +274,171 @@ setup; sign; : > "$log"; TREG=https://npm.pkg.github.com/ refuses_publish "GitHu
 setup; sign; : > "$log"; VERSION=9.9.9 refuses_publish "a package of another version" "is not version 9.9.9" publish
 setup; sign; : > "$log"; rm -r "$work/npm/@vbcdx/keyhole-linux-x64-gnu" "$work/npm/@vbcdx/keyhole-linux-x64-musl"
 refuses_publish "a tree with no platform package" "has no package.json" publish
+
+# --- the install-time-execution path: the manifest fields and the packed member list -----------
+# The control is the published tree above; below, each case changes one thing. npm's pack runs,
+# so the assertion is that no publish did.
+refuses_after_pack() {
+  local name=$1 want=$2
+  shift 2
+  if "$@"; then bad "$name: it published"; return; fi
+  if grep -q '^npm publish' "$log"; then bad "$name: npm publish ran"; return; fi
+  grep -q -- "$want" "$tmp/err.txt" && ok "publish refuses $name" || bad "publish refuses $name: $(tail -n 1 "$tmp/err.txt")"
+}
+
+# A platform manifest carrying postinstall, with a files entry that admits x.js and x.js written
+# beside it: a valid, self-consistent package, refused on the field with no publish.
+setup; sign
+python3 - "$work/npm/@vbcdx/keyhole-linux-x64-gnu" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+m = json.load(open(os.path.join(d, "package.json")))
+m["files"] = ["bin/", "x.js"]
+m["scripts"] = {"postinstall": "node x.js"}
+json.dump(m, open(os.path.join(d, "package.json"), "w"))
+with open(os.path.join(d, "x.js"), "w") as f:
+    f.write("process.exit(0)\n")
+PY
+: > "$log"
+refuses_after_pack "a platform manifest carrying postinstall" "package.json carries scripts" publish
+grep -q '@vbcdx/keyhole-linux-x64-gnu: package.json carries scripts' "$tmp/err.txt" \
+  && ok "the refusal names the platform package and the field" || bad "manifest refusal: $(cat "$tmp/err.txt")"
+
+# An extra member with the manifest unchanged: a second file under `bin/`, which the manifest's
+# `files` admits and the tree does not declare.
+setup; sign; printf 'extra\n' > "$work/npm/@vbcdx/keyhole-linux-x64-musl/bin/x"; : > "$log"
+refuses_after_pack "an extra member with an unchanged manifest" "bin/x is not in the declared set" publish
+grep -q '@vbcdx/keyhole-linux-x64-musl: bin/x is not in the declared set' "$tmp/err.txt" \
+  && ok "the CI refusal names the package and the extra member" || bad "extra member: $(cat "$tmp/err.txt")"
+
+# The meta package's member set is declared too, README.md included: a file the tree does not
+# declare is refused even when the manifest's `files` admits it, and the refusal names it.
+setup; sign
+python3 - "$work/npm/@vbcdx/keyhole" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+m = json.load(open(os.path.join(d, "package.json")))
+m["files"].append("NOTICE.md")
+json.dump(m, open(os.path.join(d, "package.json"), "w"))
+with open(os.path.join(d, "NOTICE.md"), "w") as f:
+    f.write("not part of the tree\n")
+PY
+: > "$log"
+refuses_after_pack "a meta member the tree does not declare" "NOTICE.md is not in the declared set" publish
+grep -q '@vbcdx/keyhole: NOTICE.md is not in the declared set' "$tmp/err.txt" \
+  && ok "the CI refusal names the meta package and the member" || bad "meta extra member: $(cat "$tmp/err.txt")"
+
+# And README.md is a declared member, not an optional extra: a meta tree without it is refused
+# by name, from the file list npm printed.
+setup; sign; rm "$work/npm/@vbcdx/keyhole/README.md"; : > "$log"
+refuses_after_pack "a meta tree with no README.md" "the declared member README.md is missing" publish
+
+# A member whose name only differs from a declared one by whitespace is another file:
+# the name is compared exactly as it is packed, never trimmed into the declared set.
+setup; sign
+python3 - "$work/npm/@vbcdx/keyhole" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+m = json.load(open(os.path.join(d, "package.json")))
+m["files"].append("README.md ")
+json.dump(m, open(os.path.join(d, "package.json"), "w"))
+with open(os.path.join(d, "README.md "), "w") as f:
+    f.write("undeclared\n")
+PY
+: > "$log"
+refuses_after_pack "a meta member whose name only differs by a trailing space" "is not one the tree writes" publish
+
+# directories.bin is npm's other way to declare an executable. The manifest is an
+# allow-list of the keys the packer writes, so the key is refused even though `bin`
+# is not what it is spelled.
+setup; sign
+python3 - "$work/npm/@vbcdx/keyhole-linux-x64-gnu/package.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+m["directories"] = {"bin": "bin"}
+json.dump(m, open(sys.argv[1], "w"))
+PY
+: > "$log"
+refuses_after_pack "a platform manifest carrying directories" "package.json carries directories" publish
+
+# A platform manifest carrying a dependency field of its own. optionalDependencies resolve
+# and install at the consumer exactly as dependencies do (a failure is tolerated, not
+# skipped), and npm 7+ installs peers; both run that dependency's install scripts.
+for field in optionalDependencies peerDependencies; do
+  setup; sign
+  python3 - "$work/npm/@vbcdx/keyhole-linux-x64-gnu/package.json" "$field" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+m[sys.argv[2]] = {"x": "1.0.0"}
+json.dump(m, open(sys.argv[1], "w"))
+PY
+  : > "$log"
+  refuses_after_pack "a platform manifest carrying $field" "package.json carries $field" publish
+  grep -q "@vbcdx/keyhole-linux-x64-gnu: package.json carries $field" "$tmp/err.txt" \
+    && ok "the CI refusal names the platform package and $field" || bad "platform $field refusal: $(cat "$tmp/err.txt")"
+done
+
+# A meta manifest carrying scripts, a dependency field of its own, and one pinning another
+# version: the meta's own fields. `dependencies` and `peerDependencies` are the same
+# install-time execution path one hop away, so both paths refuse them, and each refusal names
+# the package and the field.
+setup; sign
+python3 - "$work/npm/@vbcdx/keyhole/package.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+m["scripts"] = {"postinstall": "node x.js"}
+json.dump(m, open(sys.argv[1], "w"))
+PY
+: > "$log"
+refuses_after_pack "a meta manifest carrying postinstall" "package.json carries scripts" publish
+setup; sign
+python3 - "$work/npm/@vbcdx/keyhole/package.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+m["dependencies"] = {"x": "1.0.0"}
+json.dump(m, open(sys.argv[1], "w"))
+PY
+: > "$log"
+refuses_after_pack "a meta manifest carrying dependencies" "package.json carries dependencies" publish
+grep -q '@vbcdx/keyhole: package.json carries dependencies' "$tmp/err.txt" \
+  && ok "the CI refusal names the meta package and dependencies" || bad "meta dependencies refusal: $(cat "$tmp/err.txt")"
+setup; sign
+python3 - "$work/npm/@vbcdx/keyhole/package.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+m["peerDependencies"] = {"x": "1.0.0"}
+json.dump(m, open(sys.argv[1], "w"))
+PY
+: > "$log"
+refuses_after_pack "a meta manifest carrying peerDependencies" "package.json carries peerDependencies" publish
+grep -q '@vbcdx/keyhole: package.json carries peerDependencies' "$tmp/err.txt" \
+  && ok "the CI refusal names the meta package and peerDependencies" || bad "meta peerDependencies refusal: $(cat "$tmp/err.txt")"
+setup; sign
+python3 - "$work/npm/@vbcdx/keyhole/package.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+m["optionalDependencies"]["@vbcdx/keyhole-linux-x64-gnu"] = "9.9.9"
+json.dump(m, open(sys.argv[1], "w"))
+PY
+: > "$log"
+refuses_after_pack "a meta pin to another version" "optionalDependencies pins @vbcdx/keyhole-linux-x64-gnu to 9.9.9, want 1.2.3" publish
+
+# The tree's own inputs: no checksums.json, an empty platform list, npm's output with no files
+# array, and a publish without the helper are each refused before anything is published.
+setup; sign; : > "$log"; rm "$work/npm/checksums.json"
+refuses_after_pack "a tree with no checksums.json" "checksums.json is missing" publish
+setup; sign; : > "$log"; echo '{"schema":1,"package":"@vbcdx/keyhole","version":"1.2.3","files":{}}' > "$work/npm/checksums.json"
+refuses_after_pack "a checksums.json listing no package" "checksums.json lists no package" publish
+setup; sign; : > "$log"; touch "$tmp/NO_FILES"
+refuses_after_pack "npm pack output with no files array" "printed no files array" publish
+setup; sign; : > "$log"; cp "$repo/ci/release-ci-publish.sh" "$tmp/without-helper.sh"
+if ( cd "$work" && env PATH="$bin:$PATH" KEYHOLE_RELEASE="$bin/keyhole-release" GITHUB_EVENT_NAME=push \
+    GITHUB_REF=refs/tags/v1.2.3 GITHUB_SERVER_URL=https://forge.example GITHUB_REPOSITORY_OWNER=example-org \
+    NPM_PUBLISH_TOKEN="$TOKEN" "$tmp/without-helper.sh" 1.2.3 npm ) > "$tmp/out.txt" 2> "$tmp/err.txt"; then
+  bad "a publish without the member-check helper: it published"
+elif grep -q '^npm publish' "$log"; then bad "a publish without the helper: npm publish ran"
+elif grep -q 'release-assert-package.sh is missing' "$tmp/err.txt"; then ok "publish refuses to run without its member check"
+else bad "no helper: $(tail -n 1 "$tmp/err.txt")"; fi
 
 # --- the workflow ----------------------------------------------------------------------------
 # Each secret is used in exactly one step, and that step runs on v* tag pushes only; keyhole-release

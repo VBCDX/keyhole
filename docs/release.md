@@ -33,12 +33,16 @@ Every run:
 1. tests the release scripts: `ci/test-release-tag.sh` and `ci/test-release-ci.sh`;
 2. builds the web app and the static binary **cold**, restoring no Go or npm cache, at version `0.0.0-ci.<run>` or, on a `v*` tag, the tag's version. The go and web jobs restore their caches on PR and main runs only, never on a tag run: any PR's run can write those caches, so a PR must never be able to seed what a tag builds, tests or signs. `ci/test-release-ci.sh` checks every job. (The docker and compose jobs build on the runner's shared Docker daemon, whose layer cache this doesn't cover.)
 3. checks that the binary is static and that it reports that version;
-4. packs the tree (`go run ./cmd/keyhole-release pack VERSION dist npm`);
-5. runs the contract test: the installer's own minisign verifier
+4. checks that the commands the pages name are the ones this build lists, against
+   the recorded help tree (`cmd/keyhole-verbs/testdata/release-help.json`):
+   nothing is downloaded, and on a `v*` tag the tree must also name the version
+   being released;
+5. packs the tree (`go run ./cmd/keyhole-release pack VERSION dist npm`);
+6. runs the contract test: the installer's own minisign verifier
    (`ci/installer-verifier`, vendored from VBCDX/vbcdx and pinned by
    `SHA256SUMS`) must accept the tree signed with a throwaway key, and must refuse
    it under another key or with one byte of the binary changed;
-6. keeps `dist/` and `npm/` as run artifacts.
+7. keeps `dist/` and `npm/` as run artifacts.
 
 On a `v*` tag push only:
 
@@ -55,12 +59,33 @@ On a `v*` tag push only:
    the `NPM_TEST_REGISTRY` variable is set, to the test registry
    (`NPM_TEST_REGISTRY_TOKEN`). It publishes nothing unsigned, and a pre-release
    goes out as `next`, never `latest`. It refuses a public registry, an http URL
-   and credentials in the URL.
+   and credentials in the URL, and it refuses a package whose manifest fields or
+   packed member list are not the ones the tree declares, through the same
+   `ci/release-assert-package.sh` the off-CI publisher runs.
 
 Each secret appears in exactly one tag-only step, and `ci/test-release-ci.sh`
 fails CI if that ever changes. A repository secret can be read by any writer's
 workflow run: that is accepted for the DEV key, which is replaced before any
 public publish.
+
+## Before a `v*` tag
+
+The release job refuses a build whose commands differ from the recorded help
+tree, and it refuses a tree that names another release, so the tree is
+regenerated in the commit that bumps the version — before the tag exists, not
+after it fails:
+
+```sh
+go build -o dist/keyhole ./cmd/keyhole           # at the version being tagged
+dist/keyhole help > /tmp/keyhole-help.txt
+go run ./cmd/keyhole-verbs --help-file /tmp/keyhole-help.txt --docs . \
+  --fixture cmd/keyhole-verbs/testdata/release-help.json \
+  --write --source "keyhole $VERSION"
+git add cmd/keyhole-verbs/testdata/release-help.json
+```
+
+`$VERSION` is the version the tag publishes, and the same command checks it:
+`--write` rewrites the tree and then runs the gate the release job runs.
 
 ## Off CI with the release key
 
@@ -106,7 +131,23 @@ refuses with nothing published when a check fails:
    `bin/keyhole` is the binary in `dist/SHA256SUMS`;
 3. **the registries are the internal ones** — `NPM_PUBLISH_REGISTRY` (Forgejo) and,
    when `NPM_TEST_REGISTRY` names one, the test registry; never a public one, never
-   an http URL, never credentials in the URL.
+   an http URL, never credentials in the URL;
+4. **each package is what the tree declares** — `ci/release-assert-package.sh` reads
+   the package's `package.json` and its member list. The manifest is an allow-list:
+   only the keys `keyhole-release pack` writes may appear — `name`, `version`,
+   `description`, `license` and `files`, plus `os`, `cpu` and `libc` on a platform
+   package and `optionalDependencies` on the meta — so `scripts`, `bin`,
+   `directories.bin`, `dependencies`, `peerDependencies` and any field the packer
+   does not write are refused by default, because a manifest field is a way to run
+   code at a consumer's `npm install` (a resolved dependency's own install scripts run
+   one hop away). The meta's `optionalDependencies` are exactly the platform packages
+   `checksums.json` lists, each pinned to this version. Member names are compared
+   exactly as they are packed, never normalised into the declared set: `bin/keyhole `
+   with a trailing space, `bin//keyhole` and a `..` segment are each refused by name.
+   A platform package holds exactly `package.json` and `bin/keyhole`; the meta holds
+   exactly `package.json`, `checksums.json`, `checksums.json.minisig` and
+   `README.md`, the text npm shows on the package's page. A package that differs is
+   refused by name, with nothing published.
 
 What that signature covers, and what it does not: `checksums.json` lists each
 `@vbcdx/keyhole-<platform>/bin/keyhole` and its SHA-256, so the two platform

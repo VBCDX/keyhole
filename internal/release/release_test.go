@@ -142,11 +142,31 @@ func TestPackWritesTheInstallersLayout(t *testing.T) {
 		optional[name] = "0.1.0-dev.1"
 	}
 	meta := readJSON(t, filepath.Join(out, "@vbcdx/keyhole/package.json"))
-	if meta["name"] != "@vbcdx/keyhole" || meta["version"] != "0.1.0-dev.1" || !jsonList(meta["files"], "checksums.json", "checksums.json.minisig") {
+	if meta["name"] != "@vbcdx/keyhole" || meta["version"] != "0.1.0-dev.1" || !jsonList(meta["files"], "checksums.json", "checksums.json.minisig", "README.md") {
 		t.Fatalf("meta package.json %v", meta)
 	}
 	if got, _ := json.Marshal(meta["optionalDependencies"]); string(got) != string(must(json.Marshal(optional))) {
 		t.Fatalf("optionalDependencies %s", got)
+	}
+	// The package page and the tarball both come from a README.md in the package
+	// directory; without one npm has no readme to show.
+	readmePath := filepath.Join(out, "@vbcdx/keyhole", "README.md")
+	if fi, err := os.Stat(readmePath); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("the meta package's README.md: %v %v", fi, err)
+	}
+	readme, err := os.ReadFile(readmePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"# @vbcdx/keyhole",
+		"npm i -g @vbcdx/vbcdx",
+		"sudo vbcdx install service keyhole-server --version",
+		"https://www.npmjs.com/package/@vbcdx/vbcdx",
+	} {
+		if !strings.Contains(string(readme), want) {
+			t.Errorf("the meta package's README.md lacks %q:\n%s", want, readme)
+		}
 	}
 	// Nothing runs at install time, and nothing is linked onto PATH.
 	for _, k := range []string{"scripts", "bin"} {

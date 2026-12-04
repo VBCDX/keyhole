@@ -3,7 +3,7 @@
 // `cargo xtask pack-npm` / `sign` for @vbcdx/sidecar):
 //
 //	OUT/checksums.json(.minisig)                  what `--from OUT` verifies
-//	OUT/@vbcdx/keyhole/                           the meta package (same checksums.json)
+//	OUT/@vbcdx/keyhole/                           the meta package (same checksums.json, and README.md)
 //	OUT/@vbcdx/keyhole-<platform>/bin/keyhole     one package per platform
 //
 // checksums.json is {"schema":1,"package","version","files"} with files keyed
@@ -29,6 +29,8 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+
+	"github.com/VBCDX/keyhole/internal/npmreadme"
 )
 
 // Package is the npm meta package; Binary is the one file each platform
@@ -225,10 +227,13 @@ func Pack(version, dist, out string) ([]string, error) {
 		"version":              version,
 		"description":          "The Keyhole server: verified by the vbcdx service installer, never run from node_modules",
 		"license":              "MIT",
-		"files":                []string{"checksums.json", "checksums.json.minisig"},
+		"files":                []string{"checksums.json", "checksums.json.minisig", "README.md"},
 		"optionalDependencies": optional,
 	}
 	plan = append(plan, planned{filepath.Join(out, filepath.FromSlash(Package), "package.json"), marshal(meta), 0o644})
+	// npm includes this README because it is in the package directory, and shows
+	// it on the package's page. Naming it in "files" says so in the manifest too.
+	plan = append(plan, planned{filepath.Join(out, filepath.FromSlash(Package), "README.md"), npmreadme.README, 0o644})
 	sums := marshal(map[string]any{"schema": 1, "package": Package, "version": version, "files": files})
 	copies := []string{filepath.Join(out, "checksums.json"), filepath.Join(out, filepath.FromSlash(Package), "checksums.json")}
 	for _, c := range copies {

@@ -1,0 +1,30 @@
+{
+  "source": "keyhole 0.4.0-rc.3",
+  "commands": [
+    "check",
+    "grants create",
+    "grants disable",
+    "grants enable",
+    "grants list",
+    "healthcheck",
+    "help",
+    "kek generate",
+    "keys create",
+    "keys put",
+    "keys verify",
+    "load",
+    "members add",
+    "members list",
+    "members remove",
+    "orgs create",
+    "seed",
+    "serve",
+    "service csr",
+    "tools create",
+    "tools private-allow",
+    "tools publish",
+    "user create",
+    "version",
+    "workspaces create"
+  ]
+}

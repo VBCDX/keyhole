@@ -85,15 +85,31 @@ sidecar asks the Keyhole server for a granted value over the tunnel, and the con
 who the agent is first (Model A, above).
 
 **Install it with the VBCDX installer.** The installer verifies the signed release before anything
-is written (the same trust root as the sidecar). Releases are the npm package `@vbcdx/keyhole`.
-Only `0.1.0-dev.*` pre-releases exist today (see Status). **`<x.y.z>` is the version the `next`
-dist-tag names — read it, don't guess:** `npm view @vbcdx/keyhole dist-tags.next`. Install the
-version `next` names, not `latest`'s: `latest` is whatever tag a registry's publisher last set,
-not a promise of the newest (the org's Forgejo registry publishes only `next`), and where a
-registry does set it, it can still name an older pre-release. `npm view @vbcdx/keyhole dist-tags`
-prints both. Don't install an older pre-release: earlier ones lack security fixes, and some lack
-the commands this README and `docs/local-store.md` use (`keys create`, `tools create`,
-`grants create`).
+is written (the same trust root as the sidecar). Releases are the npm package `@vbcdx/keyhole`,
+published on npmjs. Install the installer plainly:
+
+```sh
+npm install -g @vbcdx/vbcdx
+vbcdx --version
+```
+
+The plain install gets the published release: on npmjs, `latest` names `0.4.0-rc.1` today, and no
+registry line is needed.
+
+**`vbcdx: command not found` right after the install:** npm put the command in its global `bin`
+directory, and that directory is not on your PATH. `npm prefix -g` prints the prefix; the command
+is in its `bin` (`/usr/local/bin` with a system Node, which is already on PATH). With nvm, a user
+prefix or another Node layout, add that `bin` to PATH, or run it by its full path.
+
+**For `sudo vbcdx …`:** the service commands run as root, so install vbcdx for root too (a global
+install on a system Node puts it in `/usr/local/bin`, on root's PATH), and set any registry line in
+root's npm config. If you installed Node and vbcdx only as your own user (nvm, or a user npm
+prefix), `sudo vbcdx` fails with `sudo: vbcdx: command not found`.
+
+**`<x.y.z>` is a published version — read it, don't guess:** `npm view @vbcdx/keyhole version`
+prints the version npmjs's `latest` names (`0.4.0-rc.1` today). Don't install an older one: earlier
+releases lack security fixes, and some lack the commands this README and `docs/local-store.md` use
+(`keys create`, `tools create`, `grants create`).
 
 **You need**, on the control plane's host:
 
@@ -114,16 +130,15 @@ the commands this README and `docs/local-store.md` use (`keys create`, `tools cr
 A minimal Debian has no `sudo` and no npm: if you are already root, run the `sudo` lines here and
 below without it, and install Node.js 22 with npm first.
 
-Set the `@vbcdx` scope's registry in the npm config of the user who runs the installer (root's, for
-`sudo`). Releases publish to the org's Forgejo npm registry,
-`https://<forgejo host>/api/packages/<owner>/npm/`; until the public release, your operator may
-name a test registry instead. A private registry needs a read token set for that URL, since npm
-keys a token by the URL, not by the scope. Then:
+The plain install above comes from npmjs; nothing else needs configuring. To install from a mirror
+instead, set the `@vbcdx` scope's registry in the npm config of the user who runs vbcdx (root's, for
+`sudo`). A private mirror needs a read token set for that URL, since npm keys a token by the URL,
+not by the scope. Then:
 
 ```sh
-npm config set @vbcdx:registry https://<forgejo host>/api/packages/<owner>/npm/
-npm config set //<forgejo host>/api/packages/<owner>/npm/:_authToken <read token>  # if a read is refused
-npm i -g @vbcdx/vbcdx      # the installer
+npm config set @vbcdx:registry https://<registry>/
+npm config set //<registry>/:_authToken <read token>  # if a read is refused
+npm i -g @vbcdx/vbcdx      # the installer, from the mirror
 sudo vbcdx install service keyhole-server --version <x.y.z> \
   --link-listen 127.0.0.1:8444 --control-url https://<tunnel name>:8443 \
   --control-ca /root/control-ca.pem --dry-run      # review the plan, then run it without --dry-run
@@ -279,7 +294,7 @@ pushed to, not developed in. Issues and PRs opened here may be moved. The workfl
 
 ## Status
 
-Early, and released as development pre-releases (`@vbcdx/keyhole` `0.1.0-dev.*`; see
+Early. Releases today are release candidates (`@vbcdx/keyhole` `0.4.0-rc.*`; see
 [Install](#install)). In so far: the Local store with its admin CLI, and resolve to a sidecar over
 the control-plane link ([What works today](#what-works-today-the-local-store)); sign-in (local
 accounts, plus optional single sign-on through any OpenID Connect provider); Postgres or SQLite;

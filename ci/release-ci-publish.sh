@@ -67,6 +67,30 @@ for dir in "${dirs[@]}"; do
     || fail "$dir is not version $version"
 done
 
+# The packed members and the manifest fields must be the tree's declared ones before
+# the first publish, exactly as on the off-CI path: this path publishes directories, so
+# npm's own `pack --dry-run` is the member list (with --ignore-scripts, and failing closed
+# when its JSON carries no files array). Both paths run ci/release-assert-package.sh, so
+# neither can publish a manifest or member list the tree does not declare.
+helper=$(cd "$(dirname "$0")" && pwd)/release-assert-package.sh
+[ -x "$helper" ] || fail "ci/release-assert-package.sh is missing; nothing is published without the member check"
+[ -f "$npm/checksums.json" ] || fail "$npm/checksums.json is missing; pack the tree first"
+python3 - "$npm/checksums.json" > "$conf/platforms" <<'PY' || fail "the tree's checksums.json is not readable"
+import json, sys
+d = json.load(open(sys.argv[1]))
+print("\n".join(sorted({k.split("/bin/")[0] for k in d["files"]})))
+PY
+[ -n "$(tr -d '[:space:]' < "$conf/platforms")" ] || fail "the tree's checksums.json lists no package"
+for dir in "${dirs[@]}"; do
+  kind=platform
+  case $dir in */@vbcdx/keyhole/) kind=meta;; esac
+  npm pack --dry-run --json --ignore-scripts "$dir" > "$conf/pack.json" 2> "$conf/pack.err" \
+    || fail "$dir: npm pack --dry-run refused, so there is no member list; nothing is published: $(tail -n 2 "$conf/pack.err" | tr '\n' ' ')"
+  "$helper" --kind "$kind" --version "$version" --manifest "$dir/package.json" \
+    --members "$conf/pack.json" --form npm --platforms "$conf/platforms" \
+    || fail "$dir is not the package the tree declares"
+done
+
 # The npm scope is @vbcdx, the keyhole packages' own scope, not read from the
 # package name: the release tree (the @vbcdx/keyhole-* platform dirs above) is
 # keyhole-specific, so a scope taken from package.json would still not make this
